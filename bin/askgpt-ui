@@ -22,6 +22,8 @@ HISTORY_TSV = STATE_DIR / "history.tsv"
 CONV_MAP_TSV = STATE_DIR / "conv_map.tsv"
 TITLES_CACHE_FILE = STATE_DIR / "conv_titles.json"
 HIDDEN_CONVS_FILE = STATE_DIR / "hidden_convs.json"
+DECISIONS_LEDGER = STATE_DIR / "decisions.jsonl"
+DECISION_CARDS_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "cogpt-decision" / "cards"
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
@@ -1032,6 +1034,78 @@ def resolve_alert_outcome(al: dict, hist_rows: list, act_jobs: list) -> dict:
     }
 
 
+def load_decisions(conv_meta: dict, limit: int = 120) -> list:
+    """Read unattended & timeout decisions from ~/.askgpt/decisions.jsonl (newest first)."""
+    if not DECISIONS_LEDGER.is_file():
+        return []
+    rows = []
+    try:
+        lines = DECISIONS_LEDGER.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw in lines[-limit:]:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        mode = d.get("mode") or ""
+        if mode in ("manual_submit", "chat_superseded"):
+            continue
+        cid = d.get("conv_id") or ""
+        d["conv_title"] = (conv_meta.get(cid) or {}).get("title") or (cid[:8] if cid else "未归属会话")
+        items = d.get("items") or []
+        parts = []
+        for it in items:
+            q = (it.get("question") or "").strip()
+            ch = "；".join(it.get("chosen") or [])
+            if q and ch:
+                parts.append(f"{q} → {ch}")
+            elif ch:
+                parts.append(ch)
+        d["chosen_summary"] = " | ".join(parts) if parts else (d.get("summary") or "-")
+        rows.append(d)
+    rows.reverse()
+    return rows
+
+
+def load_pending_decision_cards(conv_meta: dict) -> list:
+    """Scan active (pending countdown) decision cards for live dashboard visibility."""
+    if not DECISION_CARDS_DIR.is_dir():
+        return []
+    now = int(time.time())
+    out = []
+    try:
+        files = sorted(DECISION_CARDS_DIR.glob("*.json"))
+    except OSError:
+        return []
+    for p in files:
+        try:
+            c = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(c, dict) or c.get("status") != "pending":
+            continue
+        exp = int(c.get("expires_at") or 0)
+        rem = max(0, exp - now) if exp else 0
+        cid = c.get("conversation_id") or ""
+        out.append({
+            "card_id": c.get("card_id", p.stem),
+            "conv_id": cid,
+            "conv_title": (conv_meta.get(cid) or {}).get("title") or (cid[:8] if cid else "未归属会话"),
+            "title": c.get("title") or "待确认决策卡",
+            "timeout_sec": int(c.get("timeout_sec") or 0),
+            "remaining_sec": rem,
+            "created_at": int(c.get("created_at") or 0),
+        })
+    out.sort(key=lambda x: x["created_at"], reverse=True)
+    return out
+
+
 def build_state() -> dict:
     conv_meta = fetch_antigravity_conversations()
     active_jobs = load_active_jobs()
@@ -1320,8 +1394,23 @@ def build_state() -> dict:
         if al_cid:
             conv_alerts_map.setdefault(al_cid, []).append(al)
 
+    decisions = load_decisions(conv_meta, 120)
+    pending_decisions = load_pending_decision_cards(conv_meta)
+    conv_decisions_map = {}
+    for dec in decisions:
+        dcid = dec.get("conv_id") or ""
+        if dcid:
+            conv_decisions_map.setdefault(dcid, []).append(dec)
+    conv_pending_map = {}
+    for pd in pending_decisions:
+        pcid = pd.get("conv_id") or ""
+        if pcid:
+            conv_pending_map.setdefault(pcid, []).append(pd)
+
     for c in conversations:
         c["alerts"] = conv_alerts_map.get(c["id"], [])
+        c["decisions"] = conv_decisions_map.get(c["id"], [])
+        c["pending_decisions"] = conv_pending_map.get(c["id"], [])
 
     quota_state = askgpt_guard.get_quota_state(ttl_sec=180.0, allow_bg_refresh=True)
 
@@ -1336,6 +1425,8 @@ def build_state() -> dict:
         "guard_thresholds": askgpt_guard.THRESHOLDS,
         "alerts": alerts,
         "unread_alerts": [a for a in alerts if not a.get("dismissed")],
+        "decisions": decisions,
+        "pending_decisions": pending_decisions,
         "stats": {
             "active_convs": sum(1 for c in conversations if c["is_running"]),
             "active_jobs": sum(len(c["active_jobs"]) for c in conversations) + len(unassigned_active),
@@ -1723,6 +1814,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="conv-grid" class="conv-grid"></div>
 
+    <section id="decisions-card" class="card" style="display:none;">
+      <div class="card-title">
+        <span>📋 托管与超时决策台账（仅记录超时自动结算 / 开启托管 / 托管自动采纳与跳过项，手动普通提交不入账）</span>
+        <span id="decisions-count" class="badge">0 条</span>
+      </div>
+      <div id="decisions-pending" style="display:none; margin-bottom:10px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>所属会话</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
+          <tbody id="decisions-body"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section id="unassigned-card" class="card" style="display:none;">
       <div class="card-title">
         <span>未归属会话的独立 CLI 调用（如手工 --check）</span>
@@ -1812,6 +1917,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <table>
           <thead><tr><th>时间</th><th>级别</th><th>命令</th><th>触发原因摘要</th><th>最终实施的解决方法</th><th>操作</th></tr></thead>
           <tbody id="det-alerts-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="det-decisions-card" class="card" style="display:none;">
+      <div class="card-title">
+        <span>📋 本会话托管与超时决策台账</span>
+        <span id="det-decisions-count" class="badge">0 条</span>
+      </div>
+      <div id="det-decisions-pending" style="display:none; margin-bottom:10px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
+          <tbody id="det-decisions-body"></tbody>
         </table>
       </div>
     </section>
@@ -2018,6 +2137,83 @@ function renderHistoryRows(tbody, rows) {
   });
 }
 
+function renderDecisionSection(cardEl, countEl, pendingEl, tbodyEl, rows, pendingList, includeConv) {
+  const hasAny = (rows && rows.length) || (pendingList && pendingList.length);
+  cardEl.style.display = hasAny ? 'block' : 'none';
+  if (!hasAny) return;
+  const pCnt = (pendingList || []).length;
+  countEl.textContent = pCnt ? `${pCnt} 个倒计时中 · ${(rows || []).length} 条记录` : `${(rows || []).length} 条`;
+
+  pendingEl.innerHTML = '';
+  if (pCnt) {
+    pendingEl.style.display = 'flex';
+    pendingEl.style.flexWrap = 'wrap';
+    pendingEl.style.gap = '8px';
+    pendingList.forEach(pd => {
+      const mm = String(Math.floor((pd.remaining_sec || 0) / 60)).padStart(2, '0');
+      const ss = String((pd.remaining_sec || 0) % 60).padStart(2, '0');
+      const txt = includeConv
+        ? `⏱ 倒计时中 · ${pd.conv_title} · ${pd.title}（剩 ${mm}:${ss}）`
+        : `⏱ 倒计时中 · ${pd.title}（剩 ${mm}:${ss}）`;
+      const pill = el('span', 'badge b-ssh', txt);
+      if (includeConv && pd.conv_id) {
+        pill.style.cursor = 'pointer';
+        pill.addEventListener('click', () => { window.location.hash = `#/conv/${pd.conv_id}`; });
+      }
+      pendingEl.appendChild(pill);
+    });
+  } else {
+    pendingEl.style.display = 'none';
+  }
+
+  tbodyEl.innerHTML = '';
+  if (!rows || !rows.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', 'muted', '暂无已结算的托管或超时决策记录');
+    td.colSpan = includeConv ? 6 : 5;
+    tr.appendChild(td);
+    tbodyEl.appendChild(tr);
+    return;
+  }
+  const modeMeta = {
+    timeout_recommend: ['⏱ 超时按推荐结算', 'b-ssh'],
+    manual_enable_unattended: ['🚀 开启托管起点', 'b-live'],
+    unattended_auto: ['🤖 托管自动采纳', 'b-ok'],
+    unattended_skipped: ['⏭ 托管跳过待拍板', 'b-err'],
+  };
+  rows.forEach(d => {
+    const tr = document.createElement('tr');
+    const tsStr = d.ts ? new Date(d.ts * 1000).toLocaleString() : '-';
+    tr.appendChild(el('td', '', tsStr));
+    if (includeConv) {
+      const tdConv = el('td', '', d.conv_title || '-');
+      if (d.conv_id) {
+        tdConv.style.cursor = 'pointer';
+        tdConv.style.color = 'var(--primary)';
+        tdConv.addEventListener('click', () => { window.location.hash = `#/conv/${d.conv_id}`; });
+      }
+      tr.appendChild(tdConv);
+    }
+    const [mTxt, mCls] = modeMeta[d.mode] || [d.mode || '-', ''];
+    const tdMode = document.createElement('td');
+    tdMode.appendChild(el('span', 'badge ' + mCls, mTxt));
+    tr.appendChild(tdMode);
+    const tdTitle = el('td', '', d.title || '-');
+    tdTitle.style.whiteSpace = 'normal';
+    tdTitle.style.minWidth = '140px';
+    tr.appendChild(tdTitle);
+    const tdChosen = el('td', '', d.chosen_summary || '-');
+    tdChosen.style.whiteSpace = 'normal';
+    tdChosen.style.wordBreak = 'break-word';
+    tdChosen.style.minWidth = '200px';
+    tr.appendChild(tdChosen);
+    const tdNote = el('td', '', d.note || d.summary || '-');
+    tdNote.style.whiteSpace = 'normal';
+    tr.appendChild(tdNote);
+    tbodyEl.appendChild(tr);
+  });
+}
+
 function renderOverview(data) {
   document.getElementById('kpi-active-convs').textContent = data.stats.active_convs;
   document.getElementById('kpi-convs-sub').textContent = `共 ${data.stats.total_convs} 个可见会话 · 调用 ${data.stats.ok_calls}/${data.stats.fail_calls}`;
@@ -2131,6 +2327,16 @@ function renderOverview(data) {
       grid.appendChild(card);
     });
   }
+
+  renderDecisionSection(
+    document.getElementById('decisions-card'),
+    document.getElementById('decisions-count'),
+    document.getElementById('decisions-pending'),
+    document.getElementById('decisions-body'),
+    data.decisions || [],
+    data.pending_decisions || [],
+    true
+  );
 
   const uCard = document.getElementById('unassigned-card');
   const uRows = data.unassigned_history || [];
@@ -2273,6 +2479,17 @@ function renderDetail(data, cid) {
   // History for THIS conversation
   document.getElementById('det-hist-count').textContent = `${c.history.length} 条`;
   renderHistoryRows(document.getElementById('det-hist-body'), c.history);
+
+  // Unattended & timeout decisions for THIS conversation
+  renderDecisionSection(
+    document.getElementById('det-decisions-card'),
+    document.getElementById('det-decisions-count'),
+    document.getElementById('det-decisions-pending'),
+    document.getElementById('det-decisions-body'),
+    c.decisions || [],
+    c.pending_decisions || [],
+    false
+  );
 }
 
 function applyRoute() {

@@ -223,6 +223,27 @@ class TestCliGuardsAndUi(unittest.TestCase):
         self.assertIn("新", res["badge"])
         self.assertEqual(len(res["followups"]), 1)
 
+    def test_ui_decision_ledger_filters_manual_submits(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "decisions.jsonl"
+            ledger.write_text(
+                "\n".join([
+                    json.dumps({"ts": 100, "conv_id": "c1", "mode": "manual_submit", "title": "Manual", "items": [{"question": "Q", "chosen": ["A"]}]}),
+                    json.dumps({"ts": 101, "conv_id": "c1", "mode": "timeout_recommend", "title": "Timeout", "items": [{"question": "Q1", "chosen": ["Rec"]}]}),
+                    json.dumps({"ts": 102, "conv_id": "c1", "mode": "unattended_skipped", "title": "Skip", "items": [{"question": "Q2", "chosen": ["Wait"]}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            orig = ui.DECISIONS_LEDGER
+            try:
+                ui.DECISIONS_LEDGER = ledger
+                rows = ui.load_decisions({"c1": {"title": "Test Conv"}}, 50)
+            finally:
+                ui.DECISIONS_LEDGER = orig
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r["mode"] for r in rows], ["unattended_skipped", "timeout_recommend"])
+            self.assertEqual(rows[0]["conv_title"], "Test Conv")
+
     def test_installer_model_presets_and_preserve(self):
         with tempfile.TemporaryDirectory() as td:
             sb = Path(td)
