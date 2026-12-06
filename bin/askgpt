@@ -366,9 +366,13 @@ PY
   fi
   echo "过程日志: $err"
   if [ -n "${SAVE_OUT_FILE:-}" ]; then
-    mkdir -p "$(dirname "$SAVE_OUT_FILE")"
-    cp "$out" "$SAVE_OUT_FILE"
-    echo "已落盘汇报: $SAVE_OUT_FILE"
+    if [ -e "$SAVE_OUT_FILE" ] || [ -L "$SAVE_OUT_FILE" ]; then
+      echo "⚠ 跳过落盘：目标文件已存在（防覆盖已有文件）: $SAVE_OUT_FILE（原始汇报保留在 $out）" >&2
+    else
+      mkdir -p "$(dirname "$SAVE_OUT_FILE")"
+      cp "$out" "$SAVE_OUT_FILE"
+      echo "已落盘汇报: $SAVE_OUT_FILE"
+    fi
   fi
   echo "----- GPT 的汇报 -----"
   cat "$out"; echo
@@ -476,6 +480,23 @@ case "${1:-}" in
     forbid_ssh_on_readonly "--explore"
     need $# 3
     SAVE_OUT_FILE="${4:-}"
+    if [ -n "$SAVE_OUT_FILE" ]; then
+      explore_dir_abs="$(realpath -m "$2")"
+      save_abs="$(realpath -m "$SAVE_OUT_FILE")"
+      if [ -e "$save_abs" ] || [ -L "$SAVE_OUT_FILE" ]; then
+        echo "错误: --explore 落盘目标已存在（禁止覆盖已有文件/plan，请改用独立新文件名如 *-prereview.md）: $SAVE_OUT_FILE" >&2
+        exit 2
+      fi
+      case "$save_abs" in
+        *.md) ;;
+        *) echo "错误: --explore 落盘目标仅允许 .md 文件: $SAVE_OUT_FILE" >&2; exit 2 ;;
+      esac
+      case "$save_abs" in
+        "$explore_dir_abs"/*|/tmp/*) ;;
+        *) echo "错误: --explore 落盘目标必须位于本次目标目录（或 /tmp/）内: $SAVE_OUT_FILE" >&2; exit 2 ;;
+      esac
+      SAVE_OUT_FILE="$save_abs"
+    fi
     if [ "$USE_CODER" -eq 1 ]; then
       lv="$(effort_level "$CFG_EFF_EXPLORE_CODER")"
       model_flags "$WORK"

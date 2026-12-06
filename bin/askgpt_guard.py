@@ -1201,9 +1201,9 @@ def format_audit_text(res: dict) -> str:
         for r in res["risk_flags"][:6]:
             lines.append(f"    - [{r['code']}] {r['message']}")
     if res["status"] == "clean":
-        lines.append("审计结论: ✅ 正常（未见非零退出或越界高危命令，可免读原文）")
+        lines.append("审计结论: ✅ 已解析本地日志中未发现非零退出或高危命令（注：远端脚本内部写入仍须由单入口脚本自行核对主机、规范路径与 run-id）")
     else:
-        lines.append("审计结论: ⚠ 发现异常或高危标记（请定向复核上述条目，勿仅凭模型汇报放行）")
+        lines.append("审计结论: ⚠ 已解析本地日志中发现异常或高危标记（请定向复核上述条目，勿仅凭模型汇报放行）")
     return "\n".join(lines)
 
 

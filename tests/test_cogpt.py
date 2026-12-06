@@ -126,6 +126,9 @@ class TestGuardThresholdsAndAudit(unittest.TestCase):
             self.assertEqual(res["sbatch_count"], 1)
             self.assertEqual(res["job_ids"], ["987654"])
             self.assertEqual(res["tokens_used"], 12345)
+            txt_clean = guard.format_audit_text(res)
+            self.assertIn("已解析本地日志中未发现", txt_clean)
+            self.assertNotIn("可免读原文", txt_clean)
 
             bad_log = Path(td) / "bad.log"
             bad_log.write_text(
@@ -158,6 +161,37 @@ class TestCliGuardsAndUi(unittest.TestCase):
 
         r_blk3 = subprocess.run(["bash", askgpt, "--ssh", "--explore", "/tmp", "q"], capture_output=True, text=True)
         self.assertEqual(r_blk3.returncode, 2)
+
+        # --explore save-path anti-overwrite, extension, and directory boundary guards
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            existing_plan = tdir / "plan.md"
+            existing_plan.write_text("KEEP_ORIGINAL_PLAN\n", encoding="utf-8")
+
+            r_exist = subprocess.run(
+                ["bash", askgpt, "--explore", str(tdir), "check plan", str(existing_plan)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_exist.returncode, 2)
+            self.assertIn("禁止覆盖", r_exist.stderr)
+            self.assertEqual(existing_plan.read_text(encoding="utf-8"), "KEEP_ORIGINAL_PLAN\n")
+
+            bad_ext = tdir / "out.txt"
+            r_ext = subprocess.run(
+                ["bash", askgpt, "--explore", str(tdir), "check plan", str(bad_ext)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ext.returncode, 2)
+            self.assertIn(".md", r_ext.stderr)
+
+            outside_md = Path.home() / ".cogpt-outside-should-not-write.md"
+            r_out = subprocess.run(
+                ["bash", askgpt, "--explore", str(tdir), "check plan", str(outside_md)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_out.returncode, 2)
+            self.assertIn("本次目标目录", r_out.stderr)
+            self.assertFalse(outside_md.exists())
 
     def test_ui_resolution_tracking(self):
         al = {
