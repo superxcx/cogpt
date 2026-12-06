@@ -1,0 +1,42 @@
+{
+  "models": {
+    "coder": "gpt-6.2-astra",
+    "reviewer": "gpt-6.2-sol",
+    "relay": "gpt-6-luna"
+  },
+  "efforts": {
+    "work": "high",
+    "resume": "medium",
+    "explore": "medium",
+    "explore_coder": "medium",
+    "test": "low",
+    "review": "medium",
+    "recheck": "medium",
+    "relay": "max",
+    "check": "low"
+  },
+  "ephemeral_default": "auto",
+  "extra_solver_keywords": [],
+  "thresholds": {
+    "resume_warn": 2,
+    "resume_crit": 3,
+    "launch_resume_ctx_crit": 120000,
+    "launch_resume_turns_crit": 60,
+    "heavy_test_warn": 2,
+    "heavy_test_crit": 4,
+    "poll_warn": 2,
+    "poll_crit": 4,
+    "test_or_poll_warn": 3,
+    "test_or_poll_crit": 5,
+    "single_read_warn": 32768,
+    "single_read_crit": 327680,
+    "cum_read_warn": 131072,
+    "cum_read_summary": 262144,
+    "cum_read_crit": 524288,
+    "ctx_warn": 145000,
+    "ctx_crit": 210000,
+    "turns_warn": 75,
+    "turns_crit": 130,
+    "large_uncached_warn": 2
+  }
+}

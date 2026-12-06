@@ -1,0 +1,2871 @@
+#!/usr/bin/env python3
+"""askgpt-ui: Real-time cogpt multi-conversation overview & per-conversation monitor (127.0.0.1 only)."""
+
+import csv
+import datetime
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import askgpt_guard  # noqa: E402
+
+STATE_DIR = Path.home() / ".askgpt"
+ACTIVE_DIR = STATE_DIR / "active"
+HISTORY_TSV = STATE_DIR / "history.tsv"
+CONV_MAP_TSV = STATE_DIR / "conv_map.tsv"
+TITLES_CACHE_FILE = STATE_DIR / "conv_titles.json"
+HIDDEN_CONVS_FILE = STATE_DIR / "hidden_convs.json"
+BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
+
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(log|md)$")
+SAFE_CONV_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+SESSION_RE = re.compile(r"^session id:\s*(\S+)", re.MULTILINE)
+EXEC_STATUS_RE = re.compile(r"^\s*(succeeded in (\d+)ms|exited (\d+) in (\d+)ms):?\s*$")
+EXACT_LOG_RE = re.compile(r"(?:过程日志|Codex 运行失败，日志):\s*\S+/([A-Za-z0-9._-]+\.log)")
+EXACT_SID_RE = re.compile(r"会话ID:\s*([0-9a-fA-F-]{16,})")
+ASKGPT_EXEC_RE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:bash\s+)?(?:\S*/)?askgpt\s+(?!--ui\b|--help\b|-h\b|--quota\b|--audit-log\b|--check-local\b|--check-ssh\b)"
+)
+
+# In-memory caches
+_TRANSCRIPT_CACHE = {}
+_TASKS_CACHE = {}
+_LOG_TOKENS_CACHE = {}
+_CODEX_INDEX_CACHE = {"ts": 0.0, "by_sid": {}}
+_CODEX_ROLLOUT_CACHE = {}
+_CONV_META_CACHE = {"ts": 0.0, "data": {}}
+TOKENS_TAIL_RE = re.compile(r"(?:^|\n)tokens used\s*\n\s*([\d,]+)")
+SID_IN_FILENAME_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
+
+
+def _get_codex_rollout_path(sid: str):
+    if not sid or sid == "none" or not CODEX_SESSIONS_DIR.is_dir():
+        return None
+    now = time.time()
+    if sid in _CODEX_INDEX_CACHE["by_sid"]:
+        p = _CODEX_INDEX_CACHE["by_sid"][sid]
+        if p.is_file():
+            return p
+    if now - _CODEX_INDEX_CACHE["ts"] > 4.0 or not _CODEX_INDEX_CACHE["by_sid"]:
+        idx = {}
+        try:
+            for fp in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
+                m = SID_IN_FILENAME_RE.search(fp.name)
+                if m:
+                    idx[m.group(1)] = fp
+        except OSError:
+            pass
+        _CODEX_INDEX_CACHE["ts"] = now
+        _CODEX_INDEX_CACHE["by_sid"] = idx
+    return _CODEX_INDEX_CACHE["by_sid"].get(sid)
+
+
+def scan_codex_session(sid: str) -> dict:
+    """Exact mtime+size-cached token/turn/context/cache-miss metrics from ~/.codex/sessions/rollout-*.jsonl."""
+    empty = {
+        "found": False, "turns": 0, "max_ctx": 0, "gross_tokens": 0,
+        "cached_tokens": 0, "uncached_tokens": 0, "output_tokens": 0,
+        "reasoning_tokens": 0, "billable_tokens": 0, "large_uncached_turns": 0,
+    }
+    fp = _get_codex_rollout_path(sid)
+    if not fp:
+        return empty
+    try:
+        st = fp.stat()
+    except OSError:
+        return empty
+
+    cached = _CODEX_ROLLOUT_CACHE.get(sid)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    turns = 0
+    max_ctx = 0
+    large_uncached = 0
+    last_tu = None
+    seen_first = False
+    try:
+        with fp.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"token_count"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                pinfo = (obj.get("payload") or {}).get("info")
+                if not pinfo:
+                    continue
+                tu = pinfo.get("total_token_usage") or {}
+                if tu == last_tu:
+                    continue
+                last_tu = tu
+                turns += 1
+                lu = pinfo.get("last_token_usage") or {}
+                inp = int(lu.get("input_tokens") or 0)
+                cac = int(lu.get("cached_input_tokens") or 0)
+                if inp > max_ctx:
+                    max_ctx = inp
+                if seen_first and (inp - cac) > 15000:
+                    large_uncached += 1
+                seen_first = True
+    except OSError:
+        return empty
+
+    if not last_tu:
+        res = empty
+    else:
+        gross = int(last_tu.get("total_tokens") or 0)
+        inp_t = int(last_tu.get("input_tokens") or 0)
+        cac_t = int(last_tu.get("cached_input_tokens") or 0)
+        uncached = max(0, inp_t - cac_t)
+        out_t = int(last_tu.get("output_tokens") or 0)
+        reas_t = int(last_tu.get("reasoning_output_tokens") or 0)
+        res = {
+            "found": True,
+            "turns": turns,
+            "max_ctx": max_ctx,
+            "gross_tokens": gross,
+            "cached_tokens": cac_t,
+            "uncached_tokens": uncached,
+            "output_tokens": out_t,
+            "reasoning_tokens": reas_t,
+            "billable_tokens": uncached + out_t,
+            "large_uncached_turns": large_uncached,
+        }
+    _CODEX_ROLLOUT_CACHE[sid] = (st.st_mtime_ns, st.st_size, res)
+    return res
+
+
+def read_log_tokens(log_path: Path) -> int:
+    """Fast cached read of Codex 'tokens used' from the last 4KB of a log file."""
+    if not log_path.is_file():
+        return 0
+    try:
+        st = log_path.stat()
+    except OSError:
+        return 0
+    key = str(log_path)
+    cached = _LOG_TOKENS_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    val = 0
+    try:
+        with log_path.open("rb") as f:
+            if st.st_size > 65536:
+                f.seek(st.st_size - 65536)
+            chunk = f.read().decode("utf-8", errors="replace")
+        matches = TOKENS_TAIL_RE.findall(chunk)
+        if not matches and st.st_size > 65536:
+            chunk = log_path.read_text(encoding="utf-8", errors="replace")
+            matches = TOKENS_TAIL_RE.findall(chunk)
+        if matches:
+            val = int(matches[-1].replace(",", ""))
+    except (OSError, ValueError):
+        val = 0
+    _LOG_TOKENS_CACHE[key] = (st.st_mtime_ns, st.st_size, val)
+    return val
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _extract_remote_host(text: str) -> str:
+    # Match ssh [opts] <host> or scp/rsync <host>:
+    m = re.search(r"\bssh\b(?:\s+-\S+(?:\s+\S+)?)*\s+([A-Za-z0-9._-]+)(?:\s|$|['\"])", text)
+    if m and not m.group(1).startswith("-"):
+        return m.group(1)
+    m2 = re.search(r"\b(?:scp|rsync)\b[^\n]*?\s([A-Za-z0-9._-]+):", text)
+    if m2 and not m2.group(1).startswith("-"):
+        return m2.group(1)
+    return ""
+
+
+def _extract_key_files(text: str, limit: int = 2) -> list:
+    # Pick informative filenames (csv, json, log, md, py, sh, cpp, h, C, H, patch, txt)
+    found = []
+    for m in re.finditer(
+        r"([A-Za-z0-9._-]+\.(?:csv|json|log|md|py|sh|slurm|sbatch|cpp|cc|cxx|c|h|hpp|C|H|patch|txt|out|err|yaml|yml))",
+        text,
+    ):
+        name = m.group(1)
+        if name not in found and name not in ("setlocale.log", "bash.sh"):
+            found.append(name)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def classify_cmd(cmd_text: str) -> str:
+    ana = askgpt_guard.analyze_exec_command(cmd_text.splitlines())
+    low = cmd_text.lower()
+    if ana["invokes_sbatch"] or ana["invokes_srun"] or ana["invokes_srun_compile"] or ana["invokes_scancel"] or ana["is_poll"]:
+        return "Slurm"
+    if any(k in low for k in ("wmake", "allwmake", "mpicxx", "mpicc", "cmake", "g++", "gcc ")) or re.search(r"\bmake\b", low):
+        return "Build"
+    if ana["invokes_mpi"] or any(k in low for k in ("pytest", "assert ", "verify", "negative-check")):
+        return "Test"
+    if re.search(r"\bgit\s+(status|diff|log|worktree|rev-parse|show|branch|commit|add|apply|checkout)\b", low):
+        return "Git"
+    if any(t in ("ssh", "rsync", "scp") for t in ana["cmd_tokens"]):
+        return "SSH"
+    return "Shell"
+
+
+def describe_cmd(full_cmd: str) -> str:
+    """Generate a concise plain-Chinese description of a Codex shell command (0 token)."""
+    ana = askgpt_guard.analyze_exec_command(full_cmd.splitlines())
+    low = full_cmd.lower()
+    host = _extract_remote_host(full_cmd)
+    prefix = f"远端({host}) " if host else ""
+    files = _extract_key_files(full_cmd)
+    file_hint = f"（{'、'.join(files)}）" if files else ""
+
+    # Extract Slurm job id if present
+    jid_m = re.search(r"(?:job_id=|-j\s+)(\d{4,})", full_cmd)
+    jid_hint = f" {jid_m.group(1)}" if jid_m else ""
+
+    # 1. File transfer (scp / rsync)
+    if "scp" in ana["cmd_tokens"]:
+        if host and re.search(rf"\b{re.escape(host)}:", full_cmd):
+            if re.search(rf"\b{re.escape(host)}:\S+\s+\S+", full_cmd):
+                return f"从 {host} 拉取文件{file_hint}"
+            return f"上传文件至 {host}{file_hint}"
+        return f"SCP 传输文件{file_hint}"
+    if "rsync" in ana["cmd_tokens"]:
+        if host and re.search(rf"\b{re.escape(host)}:\S+\s+\S+", full_cmd):
+            return f"从 {host} 同步回传文件{file_hint}"
+        if host:
+            return f"同步代码/文件至 {host}{file_hint}"
+        return f"rsync 同步文件{file_hint}"
+
+    # 2. Slurm cluster operations (only on actual executed Slurm commands, not filenames/heredocs)
+    if ana["invokes_sbatch"]:
+        return f"{prefix}提交 Slurm 计算作业{file_hint}"
+    if ana["invokes_scancel"]:
+        return f"{prefix}取消 Slurm 作业{jid_hint}"
+    if ana["is_poll"] and re.search(r"\bwhile\b|\bsleep\b", low):
+        return f"{prefix}轮询 Slurm 作业{jid_hint} 状态"
+    if ana["is_poll"]:
+        return f"{prefix}查询 Slurm 作业{jid_hint} 状态"
+    if ana["invokes_srun_compile"]:
+        return f"{prefix}在计算节点 srun 编译构建"
+    if ana["invokes_srun"]:
+        return f"{prefix}在计算节点运行 srun 任务{file_hint}"
+
+    # 3. Build / Compile
+    if "wmake" in low or "allwmake" in low:
+        return f"{prefix}wmake 编译求解器/库"
+    if any(k in low for k in ("cmake", "mpicxx", "mpicc", "g++", "gcc ")) or re.search(r"\bmake\b", low):
+        return f"{prefix}编译构建代码{file_hint}"
+
+    # 4. Run / Test / Python analysis
+    if "pytest" in ana["cmd_tokens"]:
+        return f"{prefix}运行 pytest 自动化测试"
+    if ana["invokes_mpi"]:
+        return f"{prefix}运行 MPI 并行算例{file_hint}"
+    if re.search(r"\bpython3?\b", low):
+        if "assert" in low or "check" in low or "verify" in low:
+            return f"{prefix}Python 校验数据与断言{file_hint}"
+        if "matplotlib" in low or "plt." in low:
+            return f"{prefix}Python 生成图表{file_hint}"
+        if any(k in low for k in ("csv", "json", "summary", "manifest", "stats", "median")):
+            return f"{prefix}Python 汇总分析结果{file_hint}"
+        if ">" in full_cmd and files:
+            return f"{prefix}运行 Python 脚本并写入 {files[0]}"
+        return f"{prefix}运行 Python 脚本{file_hint}"
+
+    # 5. Git operations
+    if re.search(r"\bgit\s+status\b", low):
+        return f"{prefix}查看 Git 工作区状态"
+    if re.search(r"\bgit\s+diff\b", low):
+        return f"{prefix}对比 Git 代码差异" + ("（统计）" if "--stat" in low else "")
+    if re.search(r"\bgit\s+log\b", low):
+        return f"{prefix}查看 Git 提交历史"
+    if re.search(r"\bgit\s+worktree\b", low):
+        return f"{prefix}查看/管理 Git worktree"
+    if re.search(r"\bgit\s+rev-parse\b", low):
+        return f"{prefix}检查 Git 仓库与分支状态"
+    if re.search(r"\bgit\s+(apply|am)\b|\bpatch\b", low):
+        return f"{prefix}应用代码补丁{file_hint}"
+    if re.search(r"\bgit\s+(add|commit)\b", low):
+        return f"{prefix}暂存/提交 Git 变更"
+
+    # 6. Edit / Search / Inspect / File management
+    if re.search(r"\bapply_patch\b|\bsed\s+-i\b|\btee\b", low) or re.search(r"\bcat\s*<<[^\n]*>", low):
+        return f"{prefix}修改/写入文件{file_hint}"
+    if re.search(r"\b(rg|grep)\b", low):
+        if "--files" in low:
+            return f"{prefix}列出目录文件结构"
+        return f"{prefix}搜索代码或日志关键词{file_hint}"
+    if re.search(r"\b(cat|head|tail|sed\s+-n|nl\b)\b", low):
+        if "test -s" in low or "if [" in low:
+            return f"{prefix}检查并查看文件{file_hint}"
+        return f"{prefix}查看文件内容{file_hint}"
+    if re.search(r"\b(ls|find|stat|wc\s+-l)\b", low):
+        return f"{prefix}检查目录与文件状态{file_hint}"
+    if re.search(r"\brm\b", low):
+        return f"{prefix}清理临时或旧文件{file_hint}"
+    if re.search(r"\b(mkdir|cp|mv)\b", low):
+        return f"{prefix}准备或整理目录与文件{file_hint}"
+    if host:
+        return f"在远端 {host} 执行 Shell 命令{file_hint}"
+    return f"执行 Shell 命令{file_hint}"
+
+
+def _clean_cmd_preview(cmd_lines: list) -> str:
+    first = cmd_lines[0].strip()
+    m_bash = re.match(r"^/bin/bash -lc (['\"])(.*)\1 in /\S+\s*$", first)
+    if m_bash:
+        preview = m_bash.group(2).strip()
+    else:
+        preview = re.sub(r"^/bin/bash -lc ['\"]?", "", first)
+        preview = re.sub(r"['\"] in /\S+\s*$", "", preview).strip()
+        # If first line is only a heredoc/wrapper header, append first informative body line
+        if len(cmd_lines) > 1 and (
+            "<<" in preview or preview in ("set -o noclobber", "set -euo pipefail", "set -e")
+        ):
+            for body_line in cmd_lines[1:6]:
+                bl = body_line.strip()
+                if bl and not bl.startswith("#") and bl not in ("set -euo pipefail", "set -e", "export LC_ALL=C"):
+                    preview = f"{preview}  ▸  {bl}"
+                    break
+    if len(preview) > 180:
+        preview = preview[:177] + "..."
+    return preview
+
+
+def parse_codex_log(log_path: Path, max_tail_lines: int = 80, is_active: bool = False) -> dict:
+    """Parse Codex exec logs accurately, handling parallel exec batches and returning newest commands first."""
+    if not log_path.is_file():
+        return {
+            "exists": False,
+            "size": 0,
+            "session_id": "",
+            "tokens_used": None,
+            "commands": [],
+            "total_commands": 0,
+            "last_note": "",
+            "tail": "",
+        }
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {
+            "exists": False,
+            "size": 0,
+            "session_id": "",
+            "tokens_used": None,
+            "commands": [],
+            "total_commands": 0,
+            "last_note": "",
+            "tail": "",
+        }
+
+    sid_m = SESSION_RE.search(raw)
+    session_id = sid_m.group(1) if sid_m else ""
+
+    lines = raw.splitlines()
+    tok_matches = TOKENS_TAIL_RE.findall(raw)
+    tokens_used = int(tok_matches[-1].replace(",", "")) if tok_matches else None
+
+    commands = []
+    pending_queue = []  # FIFO queue of command indices launched in parallel batch
+    last_note = ""
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped == "exec" and i + 1 < n:
+            cmd_lines = [lines[i + 1]]
+            j = i + 2
+            if not re.search(r"['\"] in /\S+\s*$", cmd_lines[0]):
+                while j < n and (j - i) <= 35:
+                    nxt = lines[j]
+                    nxt_s = nxt.strip()
+                    if nxt_s in ("exec", "codex", "tokens used", "user") or EXEC_STATUS_RE.match(nxt):
+                        break
+                    cmd_lines.append(nxt)
+                    j += 1
+                    if re.search(r"['\"] in /\S+\s*$", nxt):
+                        break
+            full_cmd = "\n".join(cmd_lines)
+            short_cmd = _clean_cmd_preview(cmd_lines)
+            commands.append({
+                "seq": len(commands) + 1,
+                "tag": classify_cmd(full_cmd),
+                "desc": describe_cmd(full_cmd),
+                "cmd": short_cmd,
+                "status": "running",
+                "exit_code": None,
+                "duration_ms": None,
+            })
+            pending_queue.append(len(commands) - 1)
+            i = j
+            continue
+
+        m_st = EXEC_STATUS_RE.match(lines[i])
+        if m_st and pending_queue:
+            cmd_idx = pending_queue.pop(0)
+            if m_st.group(2) is not None:
+                commands[cmd_idx]["status"] = "ok"
+                commands[cmd_idx]["exit_code"] = 0
+                commands[cmd_idx]["duration_ms"] = int(m_st.group(2))
+            else:
+                commands[cmd_idx]["status"] = "err"
+                commands[cmd_idx]["exit_code"] = int(m_st.group(3))
+                commands[cmd_idx]["duration_ms"] = int(m_st.group(4))
+            i += 1
+            continue
+
+        if stripped in ("codex", "tokens used"):
+            # Turn boundary reached: any earlier unclosed pending execs in prior turns have finished
+            while pending_queue:
+                cmd_idx = pending_queue.pop(0)
+                if commands[cmd_idx]["status"] == "running":
+                    commands[cmd_idx]["status"] = "ok"
+            if stripped == "codex" and i + 1 < n:
+                note_lines = []
+                k = i + 1
+                while k < n and lines[k].strip() not in ("exec", "codex", "tokens used", "user"):
+                    if lines[k].strip():
+                        note_lines.append(lines[k].strip())
+                    if len(note_lines) >= 2:
+                        break
+                    k += 1
+                if note_lines:
+                    last_note = " ".join(note_lines)[:220]
+        i += 1
+
+    # If the overall job is already finished, no command can still be running
+    if not is_active:
+        for c in commands:
+            if c["status"] == "running":
+                c["status"] = "ok"
+
+    # Newest first for immediate visibility
+    recent_newest_first = list(reversed(commands[-40:]))
+    tail_lines = lines[-max_tail_lines:] if len(lines) > max_tail_lines else lines
+    return {
+        "exists": True,
+        "size": len(raw.encode("utf-8", errors="ignore")),
+        "session_id": session_id,
+        "tokens_used": tokens_used,
+        "commands": recent_newest_first,
+        "total_commands": len(commands),
+        "last_note": last_note,
+        "tail": "\n".join(tail_lines),
+    }
+
+
+def fetch_antigravity_conversations() -> dict:
+    """Query local Antigravity ConversationService (cached 3s) for exact titles & runState."""
+    now = time.time()
+    if now - _CONV_META_CACHE["ts"] < 3.0 and _CONV_META_CACHE["data"]:
+        return _CONV_META_CACHE["data"]
+
+    meta = {}
+    # Load cached non-sensitive titles as fallback
+    if TITLES_CACHE_FILE.is_file():
+        try:
+            saved = json.loads(TITLES_CACHE_FILE.read_text(encoding="utf-8"))
+            for cid, title in saved.items():
+                meta[cid] = {"id": cid, "title": title, "runState": "RUN_STATE_UNKNOWN", "updateTime": "", "summary": ""}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if ls_addr and csrf:
+        try:
+            req = urllib.request.Request(
+                f"http://{ls_addr}/product.v1.ConversationService/ListConversations",
+                data=json.dumps({"pageSize": 60, "includeArchived": False}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            titles_to_save = {}
+            for c in body.get("conversations", []):
+                cid = c.get("id", "")
+                if not cid:
+                    continue
+                ann = c.get("annotations") or {}
+                st = c.get("state") or {}
+                title = (ann.get("title") or "").strip()
+                summary = (st.get("summary") or "").strip()
+                if not title:
+                    title = summary[:40] if summary else cid[:8]
+                meta[cid] = {
+                    "id": cid,
+                    "title": title,
+                    "runState": st.get("runState", "RUN_STATE_IDLE"),
+                    "updateTime": st.get("updateTime", ""),
+                    "summary": summary[:160],
+                }
+                titles_to_save[cid] = title
+            if titles_to_save:
+                try:
+                    TITLES_CACHE_FILE.write_text(json.dumps(titles_to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    _CONV_META_CACHE["ts"] = now
+    _CONV_META_CACHE["data"] = meta
+    return meta
+
+
+def load_hidden_convs() -> set:
+    if not HIDDEN_CONVS_FILE.is_file():
+        return set()
+    try:
+        raw = json.loads(HIDDEN_CONVS_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x) for x in raw if SAFE_CONV_RE.match(str(x))}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return set()
+
+
+def save_hidden_convs(hidden: set):
+    clean = sorted(x for x in hidden if SAFE_CONV_RE.match(x))
+    tmp = HIDDEN_CONVS_FILE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, HIDDEN_CONVS_FILE)
+    except OSError:
+        pass
+
+
+def load_conv_map() -> dict:
+    """Load exact log_name -> conv_id ownership recorded directly by askgpt."""
+    mapping = {}
+    if not CONV_MAP_TSV.is_file():
+        return mapping
+    try:
+        with CONV_MAP_TSV.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 2 and parts[0] and parts[1]:
+                    mapping[parts[0]] = parts[1]
+    except OSError:
+        pass
+    return mapping
+
+
+def scan_conv_tasks(conv_id: str) -> dict:
+    """Authoritative ownership scan of brain/<conv_id>/.system_generated/tasks/*.log."""
+    tdir = BRAIN_DIR / conv_id / ".system_generated" / "tasks"
+    if not tdir.is_dir():
+        return {"logs": [], "sids": []}
+    try:
+        files = list(tdir.glob("*.log"))
+        sig = (len(files), max((f.stat().st_mtime_ns for f in files), default=0))
+    except OSError:
+        return {"logs": [], "sids": []}
+
+    cached = _TASKS_CACHE.get(conv_id)
+    if cached and cached[0] == sig:
+        return cached[1]
+
+    logs = set()
+    sids = set()
+    for fp in files:
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in EXACT_LOG_RE.findall(txt):
+            logs.add(m)
+        for m in EXACT_SID_RE.findall(txt):
+            sids.add(m)
+
+    res = {"logs": list(logs), "sids": list(sids)}
+    _TASKS_CACHE[conv_id] = (sig, res)
+    return res
+
+
+def scan_transcript(conv_id: str) -> dict:
+    """Fast mtime-cached scan of a conversation's transcript.jsonl for cogpt steps, focus, and direct askgpt runs."""
+    tp = BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    empty_res = {
+        "has_cogpt": False, "logs": [], "sids": [], "dirs": [],
+        "steps": [], "focus": "", "last_msg": "", "mtime": 0,
+        "neon_input_tokens": 0, "neon_output_tokens": 0, "neon_cache_tokens": 0,
+    }
+    if not tp.is_file():
+        return empty_res
+    try:
+        st = tp.stat()
+    except OSError:
+        return empty_res
+
+    cached = _TRANSCRIPT_CACHE.get(conv_id)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    logs = set()
+    sids = set()
+    dirs = set()
+    steps = []
+    focus = ""
+    last_msg = ""
+    has_cogpt = False
+    neon_in = 0
+    neon_out = 0
+    neon_cache = 0
+
+    try:
+        with tp.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if (
+                    '"update_steps"' not in line
+                    and '"update_focus"' not in line
+                    and '"PLANNER_RESPONSE"' not in line
+                    and "过程日志:" not in line
+                    and "Codex 运行失败，日志:" not in line
+                    and "会话ID:" not in line
+                    and "cogpt/SKILL.md" not in line
+                ):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                otype = obj.get("type", "")
+                if otype == "PLANNER_RESPONSE":
+                    neon_in += int(obj.get("input_tokens") or 0)
+                    neon_out += int(obj.get("output_tokens") or 0)
+                    neon_cache += int(obj.get("cache_read_tokens") or 0)
+                    c_txt = (obj.get("content") or "").strip()
+                    if c_txt:
+                        last_msg = c_txt.splitlines()[0][:180]
+                    for tc in obj.get("tool_calls") or []:
+                        tname = tc.get("name")
+                        args = tc.get("args") or {}
+                        if tname == "update_steps" and "steps" in args:
+                            try:
+                                raw_s = args["steps"]
+                                parsed_s = json.loads(raw_s) if isinstance(raw_s, str) else raw_s
+                                if isinstance(parsed_s, list):
+                                    steps = parsed_s
+                            except Exception:
+                                pass
+                        elif tname == "update_focus" and "focus" in args:
+                            focus = str(args["focus"]).strip().strip('"')
+                        elif tname == "read_file" and str(args.get("Path", "")).endswith("/cogpt/SKILL.md"):
+                            has_cogpt = True
+                        elif tname == "run_command" and "CommandLine" in args:
+                            cmd_s = str(args["CommandLine"])
+                            if ASKGPT_EXEC_RE.search(cmd_s):
+                                has_cogpt = True
+                                # Extract workspace directory argument passed to askgpt (skip ~/.local/bin/askgpt)
+                                for m_dir in re.finditer(r"(?<=\s)(/home/\S+)", cmd_s):
+                                    cand = m_dir.group(1).strip("'\"`;,)")
+                                    if "/.local/bin/" not in cand and "/.askgpt/" not in cand:
+                                        dirs.add(cand)
+                elif otype in ("TOOL_RESULT", "COMMAND_OUTPUT", "GENERIC"):
+                    txt = str(obj.get("content") or obj.get("output") or "")
+                    if "过程日志:" in txt or "Codex 运行失败，日志:" in txt:
+                        for m in EXACT_LOG_RE.findall(txt):
+                            logs.add(m)
+                            has_cogpt = True
+                    if "会话ID:" in txt:
+                        for m in EXACT_SID_RE.findall(txt):
+                            sids.add(m)
+    except OSError:
+        pass
+
+    result = {
+        "has_cogpt": has_cogpt or bool(logs),
+        "logs": list(logs),
+        "sids": list(sids),
+        "dirs": list(dirs),
+        "steps": steps,
+        "focus": focus,
+        "last_msg": last_msg,
+        "mtime": int(st.st_mtime),
+        "neon_input_tokens": neon_in,
+        "neon_output_tokens": neon_out,
+        "neon_cache_tokens": neon_cache,
+    }
+    _TRANSCRIPT_CACHE[conv_id] = (st.st_mtime_ns, st.st_size, result)
+    return result
+
+
+def load_active_jobs() -> list:
+    jobs = []
+    if not ACTIVE_DIR.is_dir():
+        return jobs
+    now = int(time.time())
+    for fp in sorted(ACTIVE_DIR.glob("*.json")):
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        pid = int(data.get("pid", -1))
+        if pid <= 0 or not pid_alive(pid):
+            continue
+        log_path = Path(data.get("log", ""))
+        parsed = parse_codex_log(log_path, max_tail_lines=80, is_active=True)
+        rollout = scan_codex_session(parsed.get("session_id", ""))
+        cmd_name = data.get("cmd", "")
+        target_dir = data.get("dir", "")
+        codex_pid = int(data.get("codex_pid", 0))
+        force_mode = int(data.get("force", 0))
+        guard = askgpt_guard.evaluate_astra_risk(
+            cmd_name,
+            log_path,
+            target_dir=target_dir,
+            session_id=parsed.get("session_id", ""),
+            rollout=rollout,
+        )
+        start_ts = int(data.get("start_ts", now))
+        jobs.append({
+            "pid": pid,
+            "codex_pid": codex_pid,
+            "force": force_mode,
+            "ephemeral": int(data.get("ephemeral", 0)),
+            "cmd": cmd_name,
+            "model": data.get("model", ""),
+            "effort": data.get("effort", ""),
+            "ssh": int(data.get("ssh", 0)),
+            "dir": target_dir,
+            "conv_id": data.get("conv_id", ""),
+            "start_ts": start_ts,
+            "elapsed_sec": max(0, now - start_ts),
+            "log_name": log_path.name if log_path.name else "",
+            "out_name": Path(data.get("out", "")).name if data.get("out") else "",
+            "parsed": parsed,
+            "rollout": rollout,
+            "guard": guard,
+        })
+    jobs.sort(key=lambda x: x["start_ts"], reverse=True)
+    return jobs
+
+
+def load_history(limit: int = 120) -> list:
+    rows = []
+    if not HISTORY_TSV.is_file():
+        return rows
+    try:
+        with HISTORY_TSV.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            for r in reader:
+                if not r.get("timestamp"):
+                    continue
+                log_p = Path(r.get("log", ""))
+                md_name = log_p.with_suffix(".md").name if log_p.suffix == ".log" else ""
+                dur_s = int(r["duration_sec"]) if (r.get("duration_sec") or "").isdigit() else 0
+                try:
+                    end_ts = int(datetime.datetime.fromisoformat(r.get("timestamp", "")).timestamp())
+                except ValueError:
+                    end_ts = 0
+                rows.append({
+                    "timestamp": r.get("timestamp", ""),
+                    "start_ts": max(0, end_ts - dur_s) if end_ts else 0,
+                    "end_ts": end_ts,
+                    "cmd": r.get("cmd", ""),
+                    "model": r.get("model", ""),
+                    "effort": r.get("effort", ""),
+                    "ssh": int(r["ssh"]) if (r.get("ssh") or "").isdigit() else 0,
+                    "duration_sec": dur_s,
+                    "exit_code": int(r["exit_code"]) if (r.get("exit_code") or "").lstrip("-").isdigit() else 0,
+                    "dir": r.get("dir", ""),
+                    "session_id": r.get("session_id", ""),
+                    "log_name": log_p.name if log_p.name else "",
+                    "md_name": md_name,
+                    "tokens": read_log_tokens(log_p) if log_p.name else 0,
+                })
+    except OSError:
+        return []
+    rows.reverse()
+    return rows[:limit]
+
+
+def _fmt_dur_cn(sec: int) -> str:
+    sec = max(0, int(sec or 0))
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}m{s}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m}m"
+
+
+def _describe_followup_run(run: dict, alert_sid: str, is_live: bool = False) -> dict:
+    cmd = run.get("cmd") or ""
+    model = (run.get("model") or "").lower()
+    effort = run.get("effort") or "-"
+    ssh_tag = " · SSH" if int(run.get("ssh") or 0) else ""
+    sid = run.get("session_id") or (run.get("parsed") or {}).get("session_id") or ""
+    same_sid = bool(alert_sid and sid and sid == alert_sid)
+    rc = None if is_live else int(run.get("exit_code") or 0)
+    dur = int(run.get("elapsed_sec") if is_live else (run.get("duration_sec") or 0))
+
+    if cmd in ("relay", "luna") or "relay" in model or "luna" in model:
+        kind = "luna"
+        label = "改派 Relay 接力"
+        short = f"Relay (--relay, {effort}{ssh_tag})"
+    elif cmd == "test":
+        kind = "sol_test"
+        label = "改派 Reviewer 独立测试"
+        short = f"Reviewer (--test, {effort}{ssh_tag})"
+    elif cmd in ("review", "recheck"):
+        kind = "sol_review"
+        label = "转交 Reviewer 只读终审"
+        short = f"Reviewer (--{cmd}, {effort})"
+    elif cmd in ("explore-coder", "explore-astra"):
+        kind = "explore_astra"
+        label = "改派 Coder 只读方案/排障"
+        short = f"Coder 只读分析 (--coder --explore, {effort})"
+    elif cmd == "explore":
+        kind = "explore_sol"
+        label = "改派 Reviewer 只读摸底"
+        short = f"Reviewer 只读摸底 (--explore, {effort})"
+    elif cmd == "work":
+        kind = "new_session"
+        label = "改开干净新 Coder 会话"
+        short = f"Coder 新会话 (work, {effort}{ssh_tag}" + (f", {sid[:8]}" if sid and sid != "none" else "") + ")"
+    elif cmd == "resume" and same_sid:
+        kind = "same_resume"
+        label = "继续原会话 --resume"
+        short = f"原会话 --resume ({effort}{ssh_tag}, {sid[:8]})"
+    elif cmd == "resume":
+        kind = "other_resume"
+        label = "切换其他会话 --resume"
+        short = f"切换会话 --resume ({effort}{ssh_tag}" + (f", {sid[:8]}" if sid and sid != "none" else "") + ")"
+    else:
+        kind = "other"
+        label = f"转执行 {cmd}"
+        short = f"{cmd} ({run.get('model') or '-'}, {effort}{ssh_tag})"
+
+    return {
+        "kind": kind,
+        "label": label,
+        "short": short,
+        "cmd": cmd,
+        "model": run.get("model") or "",
+        "effort": effort,
+        "ssh": int(run.get("ssh") or 0),
+        "is_live": is_live,
+        "exit_code": rc,
+        "duration_sec": dur,
+        "duration_text": _fmt_dur_cn(dur),
+        "session_id": sid,
+        "same_sid": same_sid,
+        "log_name": run.get("log_name") or "",
+        "md_name": run.get("md_name") or "",
+        "timestamp": run.get("timestamp") or "",
+        "start_ts": int(run.get("start_ts") or 0),
+    }
+
+
+def resolve_alert_outcome(al: dict, hist_rows: list, act_jobs: list) -> dict:
+    """Infer the actual implemented remediation after an Astra alert from real run history (0 tokens)."""
+    ats = int(al.get("ts") or 0)
+    asid = al.get("session_id") or (al.get("metrics") or {}).get("session_id") or ""
+    apid = int(al.get("pid") or 0)
+    is_warn = (al.get("level") == "warn") or (al.get("action") == "warning")
+    is_blocked = (al.get("action") == "blocked")
+
+    # 1. Identify whether the triggering run is still running or already completed
+    cur_active = None
+    for j in act_jobs:
+        jsid = (j.get("parsed") or {}).get("session_id") or ""
+        if (apid > 0 and int(j.get("pid") or 0) == apid) or (
+            asid and jsid == asid and int(j.get("start_ts") or 0) <= ats + 5
+        ):
+            cur_active = j
+            break
+
+    cur_hist = None
+    if not is_blocked and cur_active is None:
+        cands = []
+        for r in hist_rows:
+            st, et = int(r.get("start_ts") or 0), int(r.get("end_ts") or 0)
+            if not et:
+                continue
+            if st - 5 <= ats <= et + 10:
+                if not asid or asid == "none" or r.get("session_id") == asid:
+                    cands.append((abs(ats - st), r))
+        if cands:
+            cands.sort(key=lambda x: x[0])
+            cur_hist = cands[0][1]
+
+    # 2. Gather real follow-up askgpt calls launched after the alert
+    followups = []
+    for j in sorted(act_jobs, key=lambda x: int(x.get("start_ts") or 0)):
+        if j is cur_active:
+            continue
+        if int(j.get("start_ts") or 0) >= ats - 2:
+            followups.append(_describe_followup_run(j, asid, is_live=True))
+
+    for r in sorted(hist_rows, key=lambda x: int(x.get("start_ts") or 0)):
+        if r is cur_hist:
+            continue
+        st = int(r.get("start_ts") or 0)
+        if st >= ats - 2:
+            if cur_hist and st < int(cur_hist.get("end_ts") or 0) - 5 and st <= ats:
+                continue
+            followups.append(_describe_followup_run(r, asid, is_live=False))
+
+    followups.sort(key=lambda x: x["start_ts"])
+    top_f = followups[:2]
+
+    cur_summary = ""
+    if cur_active is not None:
+        cur_summary = f"原 Coder 任务仍在运行中（已耗时 {_fmt_dur_cn(cur_active.get('elapsed_sec', 0))}）"
+    elif cur_hist is not None:
+        crc = int(cur_hist.get("exit_code") or 0)
+        cdur = _fmt_dur_cn(cur_hist.get("duration_sec", 0))
+        if crc == 42:
+            cur_summary = f"原任务已熔断终止（rc=42，耗时 {cdur}）"
+        elif crc == 0:
+            cur_summary = f"原任务自行完成收尾（rc=0，耗时 {cdur}）"
+        else:
+            cur_summary = f"原任务退出（rc={crc}，耗时 {cdur}）"
+    elif is_blocked:
+        cur_summary = "危险 --resume 已被启动前拦截（未发起旧会话）"
+
+    # 3. Synthesize final actual resolution status + concise human summary
+    if cur_active is not None and not top_f:
+        return {
+            "status": "running",
+            "badge": "原任务执行中",
+            "short_note": cur_summary,
+            "summary": f"{cur_summary}，暂未发起交接调用。",
+            "cur_summary": cur_summary,
+            "followups": [],
+        }
+
+    if top_f:
+        f0 = top_f[0]
+        f1 = top_f[1] if len(top_f) > 1 else None
+        if f0["is_live"]:
+            badge = f"{f0['label']}（运行中）"
+            status = "running"
+            act_txt = f"随后已启动 {f0['short']}（运行中，已耗时 {f0['duration_text']}）"
+        else:
+            rc0 = f0["exit_code"]
+            if f0["kind"] == "same_resume":
+                badge = "继续原会话追改" if is_warn else "应急续跑原会话"
+                status = "continued" if rc0 == 0 else "failed"
+            else:
+                badge = f"已{f0['label']}" + ("" if rc0 == 0 else f"（rc={rc0}）")
+                status = "applied" if rc0 == 0 else "failed"
+            act_txt = f"随后实际执行：{f0['short']}（rc={rc0}，耗时 {f0['duration_text']}）"
+
+        if f1 is not None:
+            if f1["is_live"]:
+                act_txt += f"；紧接着启动 {f1['short']}（运行中）"
+            else:
+                act_txt += f"；紧接着执行 {f1['short']}（rc={f1['exit_code']}，耗时 {f1['duration_text']}）"
+            # If f0 was continuing same session briefly and f1 switched to Luna/Sol/new session, surface that!
+            if f0["kind"] == "same_resume" and f1["kind"] in ("luna", "sol_test", "sol_review", "new_session"):
+                badge = f"续改后{f1['label']}"
+                if not f1["is_live"] and f1["exit_code"] == 0:
+                    status = "applied"
+
+        summary = (f"{cur_summary}；{act_txt}" if cur_summary else act_txt)
+        short_note = f"{f0['short']} · " + ("运行中" if f0["is_live"] else f"rc={f0['exit_code']} · {f0['duration_text']}")
+        return {
+            "status": status,
+            "badge": badge,
+            "short_note": short_note,
+            "summary": summary,
+            "cur_summary": cur_summary,
+            "followups": top_f,
+        }
+
+    # No subsequent askgpt call recorded
+    if is_warn and cur_hist is not None and int(cur_hist.get("exit_code") or 0) == 0:
+        return {
+            "status": "continued",
+            "badge": "原任务顺利收尾",
+            "short_note": f"原任务自行完成 (rc=0 · {_fmt_dur_cn(cur_hist.get('duration_sec', 0))})",
+            "summary": f"{cur_summary}，此后本会话暂未发起新的 GPT 派活（已由主 Agent 总指挥直接收尾或待命）。",
+            "cur_summary": cur_summary,
+            "followups": [],
+        }
+    if cur_hist is not None and int(cur_hist.get("exit_code") or 0) not in (0, 42):
+        return {
+            "status": "failed",
+            "badge": "原任务异常退出",
+            "short_note": cur_summary,
+            "summary": f"{cur_summary}，此后暂未发起新的 askgpt 调用。",
+            "cur_summary": cur_summary,
+            "followups": [],
+        }
+    return {
+        "status": "pending",
+        "badge": "已阻断·待后续处理",
+        "short_note": "此后暂未发起新的 askgpt 调用",
+        "summary": f"{cur_summary or '该次操作已触发熔断'}，此后本会话暂未发起新的 askgpt 调用（可能由主 Agent 总指挥直接处理或等待指示）。",
+        "cur_summary": cur_summary,
+        "followups": [],
+    }
+
+
+def build_state() -> dict:
+    conv_meta = fetch_antigravity_conversations()
+    active_jobs = load_active_jobs()
+    history = load_history(120)
+    direct_log_map = load_conv_map()
+
+    # Only include top-level Antigravity conversations (excluding subagent brain dirs)
+    candidate_ids = set(conv_meta.keys())
+    for j in active_jobs:
+        if j.get("conv_id"):
+            candidate_ids.add(j["conv_id"])
+    for cid in direct_log_map.values():
+        if SAFE_CONV_RE.match(cid):
+            candidate_ids.add(cid)
+
+    # Fallback only if ListConversations + cache returned nothing (e.g. launched outside Antigravity)
+    if not candidate_ids and BRAIN_DIR.is_dir():
+        for p in BRAIN_DIR.iterdir():
+            if p.is_dir() and SAFE_CONV_RE.match(p.name):
+                if scan_conv_tasks(p.name)["logs"]:
+                    candidate_ids.add(p.name)
+
+    transcripts = {}
+    task_scans = {}
+    log_to_conv = dict(direct_log_map)
+    sid_to_conv = {}
+    dir_to_convs = {}
+
+    # Pass 1: authoritative per-conversation tasks/*.log (impossible to cross-contaminate)
+    for cid in sorted(candidate_ids):
+        tinfo = scan_transcript(cid)
+        tk = scan_conv_tasks(cid)
+        if tk["logs"] or tk["sids"]:
+            tinfo = dict(tinfo)
+            tinfo["has_cogpt"] = True
+        transcripts[cid] = tinfo
+        task_scans[cid] = tk
+        for lg in tk["logs"]:
+            log_to_conv.setdefault(lg, cid)
+        for sd in tk["sids"]:
+            sid_to_conv.setdefault(sd, cid)
+
+    # Pass 2: synchronous askgpt calls printed in transcript tool outputs (only if unclaimed)
+    for cid in sorted(candidate_ids):
+        tinfo = transcripts[cid]
+        for lg in tinfo["logs"]:
+            log_to_conv.setdefault(lg, cid)
+        for sd in tinfo["sids"]:
+            sid_to_conv.setdefault(sd, cid)
+        for dr in tinfo["dirs"]:
+            if not dr.startswith("/tmp/"):
+                dir_to_convs.setdefault(dr, []).append((tinfo["mtime"], cid))
+
+    # Also infer authoritative directory ownership from history rows already matched by log/sid
+    for r in history:
+        cid = log_to_conv.get(r["log_name"]) or sid_to_conv.get(r["session_id"])
+        dr = r.get("dir", "")
+        if cid and dr and not dr.startswith("/tmp/"):
+            # Weight authoritative history dir higher than transcript heuristic
+            dir_to_convs.setdefault(dr, []).append((transcripts.get(cid, {}).get("mtime", 0) + 10_000_000_000, cid))
+
+    dir_to_conv = {
+        dr: sorted(pairs, reverse=True)[0][1] for dr, pairs in dir_to_convs.items()
+    }
+
+    def resolve_conv(job: dict) -> str:
+        if job.get("conv_id"):
+            return job["conv_id"]
+        if job.get("log_name") and job["log_name"] in log_to_conv:
+            return log_to_conv[job["log_name"]]
+        sid = job.get("session_id") or (job.get("parsed") or {}).get("session_id", "")
+        if sid and sid in sid_to_conv:
+            return sid_to_conv[sid]
+        dr = job.get("dir", "")
+        if dr and dr in dir_to_conv:
+            return dir_to_conv[dr]
+        return ""
+
+    guard_cfg = askgpt_guard.load_guard_config()
+    # GET /api/state is strictly read-only: CLI askgpt watchdog is the single auto-termination executor.
+    conv_active = {}
+    unassigned_active = []
+    for j in active_jobs:
+        cid = resolve_conv(j)
+        j["conv_id"] = cid
+        if cid:
+            conv_active.setdefault(cid, []).append(j)
+        else:
+            unassigned_active.append(j)
+
+    conv_history = {}
+    unassigned_history = []
+    for r in history:
+        cid = resolve_conv(r)
+        r["conv_id"] = cid
+        if cid:
+            conv_history.setdefault(cid, []).append(r)
+        else:
+            unassigned_history.append(r)
+
+    # Compute per-call delta_tokens (avoiding resume cumulative double-count) chronologically
+    prev_cum_by_sid = {}
+    for r in reversed(history):
+        sid = r.get("session_id") or ""
+        cum = int(r.get("tokens") or 0)
+        if sid and sid != "none":
+            prev = prev_cum_by_sid.get(sid, 0)
+            if r.get("cmd") == "resume" and prev > 0 and cum >= prev:
+                r["delta_tokens"] = cum - prev
+                r["is_resume_delta"] = True
+            else:
+                r["delta_tokens"] = cum
+                r["is_resume_delta"] = False
+            if cum > prev:
+                prev_cum_by_sid[sid] = cum
+        else:
+            r["delta_tokens"] = cum
+            r["is_resume_delta"] = False
+
+    def summarize_sessions(hist_rows: list, act_jobs: list) -> dict:
+        """Deduplicate GPT token metrics by unique session_id using exact Codex rollout files (Astra / Sol / Luna)."""
+        def _role_of(row_or_job: dict) -> str:
+            c = row_or_job.get("cmd") or ""
+            m = (row_or_job.get("model") or "").lower()
+            if c in ("work", "resume", "explore-coder", "explore-astra") or "astra" in m:
+                return "astra"
+            if c in ("relay", "luna") or "relay" in m or "luna" in m:
+                return "luna"
+            return "sol"
+
+        seen_sids = {}
+        fallback = {"astra": 0, "sol": 0, "luna": 0}
+        for r in hist_rows:
+            sid = r.get("session_id") or ""
+            role = _role_of(r)
+            if sid and sid != "none":
+                info = seen_sids.setdefault(sid, {"role": role, "log_max": 0})
+                if role == "astra":
+                    info["role"] = "astra"
+                elif role == "luna" and info["role"] != "astra":
+                    info["role"] = "luna"
+                if int(r.get("tokens") or 0) > info["log_max"]:
+                    info["log_max"] = int(r.get("tokens") or 0)
+            else:
+                fallback[role] += int(r.get("tokens") or 0)
+        for j in act_jobs:
+            sid = (j.get("parsed") or {}).get("session_id") or ""
+            role = _role_of(j)
+            if sid and sid != "none":
+                info = seen_sids.setdefault(sid, {"role": role, "log_max": 0})
+                if role == "astra":
+                    info["role"] = "astra"
+                elif role == "luna" and info["role"] != "astra":
+                    info["role"] = "luna"
+
+        bills = dict(fallback)
+        gross_tot = 0
+        turns_tot = 0
+        max_ctx = 0
+        misses_tot = 0
+        for sid, info in seen_sids.items():
+            ro = scan_codex_session(sid)
+            if ro["found"]:
+                bill = ro["billable_tokens"]
+                gross_tot += ro["gross_tokens"]
+                turns_tot += ro["turns"]
+                if ro["max_ctx"] > max_ctx:
+                    max_ctx = ro["max_ctx"]
+                misses_tot += ro["large_uncached_turns"]
+            else:
+                bill = info["log_max"]
+            bills[info["role"]] += bill
+        return {
+            "gpt_tokens": bills["astra"] + bills["sol"] + bills["luna"],
+            "gpt_astra_tokens": bills["astra"],
+            "gpt_sol_tokens": bills["sol"],
+            "gpt_luna_tokens": bills["luna"],
+            "gpt_gross_tokens": gross_tot,
+            "gpt_turns": turns_tot,
+            "gpt_max_ctx": max_ctx,
+            "gpt_large_uncached": misses_tot,
+        }
+
+    hidden_set = load_hidden_convs()
+    conversations = []
+    hidden_convs = []
+    for cid in candidate_ids:
+        tinfo = transcripts.get(cid, {})
+        c_act = conv_active.get(cid, [])
+        c_hist = conv_history.get(cid, [])
+        # Include any conversation that uses cogpt/askgpt or has active/historical askgpt jobs
+        if not (c_act or c_hist or tinfo.get("has_cogpt")):
+            continue
+        cm = conv_meta.get(cid, {})
+        title = cm.get("title") or cid[:8]
+        if cid in hidden_set:
+            hidden_convs.append({"id": cid, "title": title})
+            continue
+        run_state = cm.get("runState", "RUN_STATE_IDLE")
+        total_sec = sum(x["duration_sec"] for x in c_hist) + sum(x["elapsed_sec"] for x in c_act)
+        sess_sum = summarize_sessions(c_hist, c_act)
+        neon_in_tok = int(tinfo.get("neon_input_tokens") or 0)
+        neon_out_tok = int(tinfo.get("neon_output_tokens") or 0)
+        neon_cache_tok = int(tinfo.get("neon_cache_tokens") or 0)
+        neon_eff_tok = neon_in_tok + neon_out_tok
+        ssh_cnt = sum(1 for x in c_hist if x["ssh"] == 1) + sum(1 for x in c_act if x["ssh"] == 1)
+        dirs_seen = sorted({x["dir"] for x in c_act + c_hist if x.get("dir") and not x["dir"].startswith("/tmp/")})
+        is_running = bool(c_act) or run_state == "RUN_STATE_RUNNING"
+
+        # Current phase summary
+        if c_act:
+            top = c_act[0]
+            if top["cmd"] in ("explore-coder", "explore-astra"):
+                role_lbl = "Coder 只读分析"
+            elif top["cmd"] in ("work", "resume") or "astra" in (top.get("model") or "").lower():
+                role_lbl = "Coder 编码"
+            elif top["cmd"] in ("relay", "luna") or "luna" in (top.get("model") or "").lower():
+                role_lbl = "Relay 接力"
+            elif top["cmd"] == "explore":
+                role_lbl = "Reviewer 摸底"
+            else:
+                role_lbl = "Reviewer 审测"
+            phase_label = f"{role_lbl} ({top['cmd']})" + (" · SSH" if top["ssh"] else "")
+        elif run_state == "RUN_STATE_RUNNING":
+            phase_label = "主 Agent 运行中"
+        else:
+            phase_label = "空闲 / 已完成"
+
+        conversations.append({
+            "id": cid,
+            "title": title,
+            "runState": run_state,
+            "is_running": is_running,
+            "phase_label": phase_label,
+            "updateTime": cm.get("updateTime", ""),
+            "mtime": tinfo.get("mtime", 0),
+            "dirs": dirs_seen,
+            "focus": tinfo.get("focus", ""),
+            "last_msg": tinfo.get("last_msg", ""),
+            "steps": tinfo.get("steps", []),
+            "active_jobs": c_act,
+            "history": c_hist,
+            "history_count": len(c_hist),
+            "ssh_count": ssh_cnt,
+            "total_gpt_sec": total_sec,
+            **sess_sum,
+            "neon_input_tokens": neon_in_tok,
+            "neon_output_tokens": neon_out_tok,
+            "neon_cache_tokens": neon_cache_tok,
+            "neon_eff_tokens": neon_eff_tok,
+        })
+
+    conversations.sort(
+        key=lambda c: (
+            2 if c["active_jobs"] else (1 if c["is_running"] else 0),
+            c["mtime"],
+        ),
+        reverse=True,
+    )
+
+    total_calls = len(history)
+    ok_calls = sum(1 for r in history if r["exit_code"] == 0)
+    ssh_calls = sum(1 for r in history if r["ssh"] == 1)
+    # Deduplicated totals across visible conversations
+    vis_hist = [r for c in conversations for r in c["history"]] + unassigned_history
+    vis_act = [j for c in conversations for j in c["active_jobs"]] + unassigned_active
+    global_sess = summarize_sessions(vis_hist, vis_act)
+    total_neon_in = sum(c["neon_input_tokens"] for c in conversations)
+    total_neon_out = sum(c["neon_output_tokens"] for c in conversations)
+    total_neon_cache = sum(c["neon_cache_tokens"] for c in conversations)
+
+    alerts = askgpt_guard.load_alerts(100)
+    conv_alerts_map = {}
+    for al in alerts:
+        al_cid = al.get("conv_id") or ""
+        if not al.get("conv_title"):
+            al["conv_title"] = (conv_meta.get(al_cid) or {}).get("title") or (al_cid[:8] if al_cid else "独立 CLI")
+        if al_cid:
+            h_scope = conv_history.get(al_cid, [])
+            a_scope = conv_active.get(al_cid, [])
+        else:
+            adir = al.get("dir") or ""
+            h_scope = [r for r in history if adir and r.get("dir") == adir]
+            a_scope = [j for j in active_jobs if adir and j.get("dir") == adir]
+        al["resolution"] = resolve_alert_outcome(al, h_scope, a_scope)
+        if al_cid:
+            conv_alerts_map.setdefault(al_cid, []).append(al)
+
+    for c in conversations:
+        c["alerts"] = conv_alerts_map.get(c["id"], [])
+
+    quota_state = askgpt_guard.get_quota_state(ttl_sec=180.0, allow_bg_refresh=True)
+
+    return {
+        "now": int(time.time()),
+        "quota": quota_state,
+        "conversations": conversations,
+        "hidden_convs": hidden_convs,
+        "unassigned_active": unassigned_active,
+        "unassigned_history": unassigned_history,
+        "guard_config": guard_cfg,
+        "guard_thresholds": askgpt_guard.THRESHOLDS,
+        "alerts": alerts,
+        "unread_alerts": [a for a in alerts if not a.get("dismissed")],
+        "stats": {
+            "active_convs": sum(1 for c in conversations if c["is_running"]),
+            "active_jobs": sum(len(c["active_jobs"]) for c in conversations) + len(unassigned_active),
+            "total_convs": len(conversations),
+            "hidden_count": len(hidden_convs),
+            "total_calls": total_calls,
+            "ok_calls": ok_calls,
+            "fail_calls": total_calls - ok_calls,
+            "ssh_calls": ssh_calls,
+            **global_sess,
+            "neon_eff_tokens": total_neon_in + total_neon_out,
+            "neon_input_tokens": total_neon_in,
+            "neon_output_tokens": total_neon_out,
+            "neon_cache_tokens": total_neon_cache,
+        },
+    }
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>cogpt 多会话实时监控中心</title>
+<style>
+  :root {
+    --font-sans: "Inter", "Ubuntu", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Mono", "Ubuntu Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --soft: #f0f4f9;
+    --border: #dde4ee;
+    --text: #15202b;
+    --muted: #5c6b7a;
+    --primary: #2563eb;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+    --purple: #7c3aed;
+    --code-bg: #0f172a;
+    --code-fg: #e2e8f0;
+  }
+  [data-theme="dark"] {
+    --bg: #0b1120;
+    --card: #111827;
+    --soft: #1e293b;
+    --border: #263449;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --primary: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --purple: #a78bfa;
+    --code-bg: #020617;
+    --code-fg: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  button, input, select { font-family: inherit; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 18px 20px 44px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+  }
+  .title-block h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 8px; }
+  .title-block p { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+    padding: 5px 10px; border-radius: 999px; background: var(--card); border: 1px solid var(--border);
+  }
+  .quota-pill {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 12px;
+    padding: 4px 10px; border-radius: 999px; background: var(--card); border: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
+  }
+  .quota-label { color: var(--muted); font-weight: 500; }
+  .quota-bar {
+    display: inline-flex; align-items: stretch;
+    width: 64px; height: 7px; border-radius: 999px; background: var(--soft);
+    overflow: hidden; border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    flex-shrink: 0;
+  }
+  .quota-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--ok); transition: width 0.25s ease; }
+  .quota-bar-fill.warn { background: var(--warn); }
+  .quota-bar-fill.err { background: var(--err); }
+  .quota-pct { font-weight: 700; color: var(--text); }
+  .quota-pct.warn { color: var(--warn); }
+  .quota-pct.err { color: var(--err); }
+  .quota-reset { color: var(--muted); font-size: 11.5px; }
+  .quota-btn {
+    cursor: pointer; border: none; background: transparent; color: var(--muted);
+    font-size: 13px; line-height: 1; padding: 1px 3px; border-radius: 4px;
+  }
+  .quota-btn:hover { color: var(--primary); }
+  .quota-btn.spinning { display: inline-block; animation: qspin 0.9s linear infinite; color: var(--primary); }
+  @keyframes qspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .dot.busy { background: var(--primary); animation: pulse 1.2s infinite; }
+  .dot.paused { background: var(--muted); animation: none; }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(1.25); } }
+  button.btn {
+    cursor: pointer; font-size: 12px; padding: 6px 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+  }
+  button.btn:hover { border-color: var(--primary); color: var(--primary); }
+  button.btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  button.btn-danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+  button.btn-danger:hover { background: color-mix(in srgb, var(--err) 12%, transparent); border-color: var(--err); color: var(--err); }
+  button.card-del {
+    cursor: pointer; border: 1px solid transparent; background: transparent; color: var(--muted);
+    font-size: 14px; line-height: 1; padding: 2px 6px; border-radius: 6px;
+  }
+  button.card-del:hover { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); background: color-mix(in srgb, var(--err) 10%, transparent); }
+  .conv-head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .breadcrumb-spacer { flex: 1; }
+
+  .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
+  .kpi-row-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+  @media (max-width: 960px) { .kpi-row { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 720px) { .kpi-row, .kpi-row-4 { grid-template-columns: repeat(2, 1fr); } }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; letter-spacing: -0.01em; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+
+  /* Overview Conversation Cards */
+  .conv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 18px; }
+  @media (max-width: 820px) { .conv-grid { grid-template-columns: 1fr; } }
+  .conv-card {
+    background: var(--card); border: 1.5px solid var(--border); border-radius: 14px;
+    padding: 15px 16px; cursor: pointer; transition: all 0.18s ease; display: flex; flex-direction: column; gap: 9px;
+  }
+  .conv-card:hover { border-color: var(--primary); transform: translateY(-1px); }
+  .conv-card.live {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 15%, transparent);
+  }
+  .conv-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .conv-title { font-size: 16px; font-weight: 700; color: var(--text); margin: 0; }
+  .conv-sub { font-size: 12px; color: var(--muted); word-break: break-all; }
+  .conv-latest {
+    font-size: 12px; background: var(--soft); border-radius: 8px; padding: 8px 10px;
+    border: 1px solid var(--border); color: var(--text);
+  }
+  .conv-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); padding-top: 4px; border-top: 1px solid var(--border); }
+
+  /* Badges */
+  .badge {
+    display: inline-block; font-size: 11.5px; font-weight: 500; padding: 2px 8px;
+    border-radius: 6px; background: var(--soft); color: var(--text);
+    font-family: var(--font-sans); font-variant-numeric: tabular-nums; letter-spacing: 0.01em;
+  }
+  .b-live { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); }
+  .b-high { background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); }
+  .b-med { background: color-mix(in srgb, var(--primary) 15%, transparent); color: var(--primary); }
+  .b-low { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .b-ssh { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  .b-ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .b-err { background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); }
+  .b-sol { background: color-mix(in srgb, var(--purple) 18%, transparent); color: var(--purple); }
+  .b-luna { background: color-mix(in srgb, #0891b2 18%, transparent); color: #0891b2; }
+  .b-max { background: color-mix(in srgb, #9333ea 18%, transparent); color: #9333ea; }
+
+  /* Detail Sub-page */
+  .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .pipeline { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+  @media (max-width: 760px) { .pipeline { grid-template-columns: repeat(2, 1fr); } }
+  .stage { background: var(--card); border: 1.5px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .stage.active { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
+  .stage.active-ssh { border-color: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent); }
+  .stage.active-sol { border-color: var(--purple); box-shadow: 0 0 0 3px color-mix(in srgb, var(--purple) 18%, transparent); }
+  .stage-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+  .stage-name { font-weight: 700; font-size: 13px; }
+  .stage-state { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--soft); color: var(--muted); }
+  .stage.active .stage-state { background: color-mix(in srgb, var(--primary) 18%, transparent); color: var(--primary); font-weight: 600; }
+  .stage.active-ssh .stage-state { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); font-weight: 600; }
+  .stage.active-sol .stage-state { background: color-mix(in srgb, var(--purple) 18%, transparent); color: var(--purple); font-weight: 600; }
+  .stage-sub { font-size: 12px; color: var(--muted); }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+  .card-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 10px; font-size: 14px; font-weight: 700; }
+
+  .steps-list { display: flex; flex-wrap: wrap; gap: 8px; }
+  .step-chip {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 5px 10px;
+    border-radius: 8px; background: var(--soft); border: 1px solid var(--border);
+  }
+  .step-chip.done { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .step-chip.in_progress { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, var(--card)); font-weight: 600; }
+
+  .active-job { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--soft); margin-bottom: 10px; }
+  .job-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .job-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .timer { font-family: var(--font-sans); font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; color: var(--primary); }
+
+  .cmd-list {
+    display: flex; flex-direction: column; gap: 8px; max-height: 310px; overflow-y: auto;
+    margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+  }
+  .cmd-row {
+    display: flex; flex-direction: column; gap: 3px;
+    padding-bottom: 7px; border-bottom: 1px dashed var(--border);
+  }
+  .cmd-row:last-child { padding-bottom: 0; border-bottom: none; }
+  .cmd-head { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+  .cmd-desc { flex: 1; font-weight: 500; color: var(--text); word-break: break-word; }
+  .cmd-tag { flex-shrink: 0; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 5px; background: var(--soft); color: var(--muted); font-family: var(--font-sans); }
+  .cmd-tag.Slurm { background: color-mix(in srgb, var(--purple) 18%, transparent); color: var(--purple); }
+  .cmd-tag.SSH { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+  .cmd-tag.Build { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); }
+  .cmd-tag.Test { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .cmd-tag.Git { background: color-mix(in srgb, #0891b2 16%, transparent); color: #0891b2; }
+  .cmd-tag.Timer { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .cmd-raw {
+    padding-left: 20px; font-size: 12.5px; font-family: var(--font-mono);
+    color: var(--muted); word-break: break-all; line-height: 1.4;
+  }
+  .cmd-dur { flex-shrink: 0; color: var(--muted); font-size: 12px; font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
+
+  pre.log-box {
+    margin: 8px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--code-bg);
+    color: var(--code-fg); font-size: 12.5px; font-family: var(--font-mono);
+    max-height: 300px; overflow: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+  }
+  .empty { color: var(--muted); font-size: 13px; padding: 10px 0; text-align: center; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; background: var(--soft); }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--soft); }
+  tbody tr.selected { background: color-mix(in srgb, var(--primary) 12%, transparent); }
+  .dir-cell { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tab { cursor: pointer; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
+  .tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  /* Astra Guardrail Alerts & Remediation Modal */
+  button.btn-guard-on {
+    border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+    background: color-mix(in srgb, var(--ok) 10%, var(--card));
+    color: var(--ok); font-weight: 600;
+  }
+  button.btn-guard-off {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+    color: var(--warn);
+  }
+  .alert-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 14px; border-radius: 10px; margin-bottom: 14px;
+    background: color-mix(in srgb, var(--err) 10%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--err) 40%, var(--border));
+    font-size: 13px;
+  }
+  .warn-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-top: 6px; padding: 7px 10px; border-radius: 8px; font-size: 12px;
+    background: color-mix(in srgb, var(--warn) 13%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+    color: var(--text);
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 9999; display: none; align-items: center; justify-content: center;
+    background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(3px); padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    width: 100%; max-width: 680px; max-height: 88vh; overflow-y: auto;
+    background: var(--card); border: 1.5px solid color-mix(in srgb, var(--err) 45%, var(--border));
+    border-radius: 16px; padding: 20px 22px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+  }
+  .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .modal-title { margin: 0; font-size: 17px; font-weight: 700; color: var(--err); }
+  .modal-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .trigger-list { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+  .trigger-item {
+    padding: 8px 11px; border-radius: 8px; font-size: 13px; font-weight: 500;
+    background: color-mix(in srgb, var(--err) 10%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border));
+    color: var(--err);
+  }
+  .res-card {
+    padding: 11px 13px; border-radius: 10px; margin: 8px 0 14px;
+    background: color-mix(in srgb, var(--ok) 8%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--ok) 38%, var(--border));
+    border-left: 4px solid var(--ok);
+  }
+  .res-card.running {
+    background: color-mix(in srgb, var(--primary) 8%, var(--card));
+    border-color: color-mix(in srgb, var(--primary) 38%, var(--border));
+    border-left-color: var(--primary);
+  }
+  .res-card.continued, .res-card.pending {
+    background: color-mix(in srgb, var(--warn) 8%, var(--card));
+    border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+    border-left-color: var(--warn);
+  }
+  .res-card.failed {
+    background: color-mix(in srgb, var(--err) 8%, var(--card));
+    border-color: color-mix(in srgb, var(--err) 38%, var(--border));
+    border-left-color: var(--err);
+  }
+  .res-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }
+  .res-summary { font-size: 12.5px; color: var(--text); line-height: 1.5; }
+  .res-steps { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .res-step {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 6px 9px; border-radius: 7px; background: var(--soft); border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .res-cell-note { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+  .sol-list { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 16px; }
+  .sol-card {
+    padding: 11px 13px; border-radius: 10px; background: var(--soft); border: 1px solid var(--border);
+  }
+  .sol-title { font-weight: 600; font-size: 13.5px; color: var(--text); margin-bottom: 4px; }
+  .sol-detail { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .sol-cmd-row {
+    display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 7px 10px;
+    border-radius: 7px; background: var(--code-bg); color: var(--code-fg);
+    font-family: var(--font-mono); font-size: 12px;
+  }
+  .sol-cmd-text { flex: 1; word-break: break-all; }
+  .modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>cogpt 多会话实时监控中心</h1>
+      <p>自动同步 Antigravity 会话名 · 追踪主 Agent 步骤与 Coder/Reviewer/Relay 实时命令流（本机只读，0 token）</p>
+    </div>
+    <div class="controls">
+      <span id="quota-pill" class="quota-pill" title="GPT 官方 Pro 周额度直读（0 Token，每 3 分钟自动同步）">
+        <span id="quota-label" class="quota-label">GPT 周额度</span>
+        <span class="quota-bar"><span id="quota-bar-fill" class="quota-bar-fill" style="width:0%"></span></span>
+        <span id="quota-pct" class="quota-pct">读取中...</span>
+        <span id="quota-reset" class="quota-reset"></span>
+        <button id="quota-refresh-btn" class="quota-btn" title="立即刷新 GPT 官方周额度">↻</button>
+      </span>
+      <span class="pill"><span id="status-dot" class="dot"></span><span id="status-text">连接中...</span></span>
+      <button id="guard-btn" class="btn btn-guard-on" title="控制 CLI askgpt 的 Coder 自动熔断开关">🛡 Coder 自动熔断：开</button>
+      <button id="alert-hist-btn" class="btn" style="display:none;" title="查看最近一次 Coder 熔断详情与解决办法">熔断记录</button>
+      <button id="pause-btn" class="btn">暂停刷新</button>
+      <button id="theme-btn" class="btn">深/浅色</button>
+    </div>
+  </header>
+
+  <div id="alert-strip" class="alert-strip">
+    <span id="alert-strip-text"></span>
+    <div class="controls">
+      <button id="alert-strip-view" class="btn btn-danger">查看熔断详情与解决办法</button>
+      <button id="alert-strip-clear" class="btn">全部已读</button>
+    </div>
+  </div>
+
+  <!-- VIEW 1: ALL CONVERSATIONS OVERVIEW -->
+  <main id="view-overview">
+    <div class="kpi-row">
+      <div class="kpi"><div class="kpi-label">运行中会话</div><div id="kpi-active-convs" class="kpi-val">0</div><div id="kpi-convs-sub" class="kpi-sub">共 0 个可见会话</div></div>
+      <div class="kpi"><div class="kpi-label">活跃任务（Coder / Reviewer / Relay）</div><div id="kpi-active-jobs" class="kpi-val">0</div><div id="kpi-ssh-sub" class="kpi-sub">SSH 超算 0 次</div></div>
+      <div class="kpi"><div class="kpi-label">GPT 净耗 Token（去重）</div><div id="kpi-gpt-tok" class="kpi-val">0</div><div id="kpi-gpt-tok-sub" class="kpi-sub">Coder 0 · Reviewer 0 · Relay 0</div></div>
+      <div class="kpi"><div class="kpi-label">GPT 总处理量 · 轮次</div><div id="kpi-gpt-gross" class="kpi-val">0</div><div id="kpi-gpt-gross-sub" class="kpi-sub">0 轮 · 大额非缓存 0 次</div></div>
+      <div class="kpi"><div class="kpi-label">主 Agent Token（新输入+输出）</div><div id="kpi-neon-tok" class="kpi-val">0</div><div id="kpi-neon-tok-sub" class="kpi-sub">缓存命中 0</div></div>
+    </div>
+
+    <div class="card-title" style="margin-bottom:10px;">
+      <span>所有 cogpt 会话总览（点击卡片进入独立子页面）</span>
+      <div class="controls">
+        <button class="btn filter-pill active" data-filter="all">全部会话</button>
+        <button class="btn filter-pill" data-filter="running">仅运行中</button>
+        <button id="restore-hidden-btn" class="btn" style="display:none;" title="恢复所有已移出监控页的会话"></button>
+      </div>
+    </div>
+    <div id="conv-grid" class="conv-grid"></div>
+
+    <section id="unassigned-card" class="card" style="display:none;">
+      <div class="card-title">
+        <span>未归属会话的独立 CLI 调用（如手工 --check）</span>
+        <span id="unassigned-count" class="badge">0</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>命令</th><th>模型</th><th>档位</th><th>SSH</th><th>耗时</th><th>Tokens</th><th>状态</th><th>目录</th></tr></thead>
+          <tbody id="unassigned-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- VIEW 2: SINGLE CONVERSATION SUB-PAGE -->
+  <main id="view-detail" style="display:none;">
+    <div class="breadcrumb">
+      <button id="back-btn" class="btn">← 返回所有会话总览</button>
+      <h2 id="det-title" style="margin:0; font-size:18px;">会话详情</h2>
+      <span id="det-phase" class="badge b-live"></span>
+      <span id="det-id" class="stage-sub"></span>
+      <span class="breadcrumb-spacer"></span>
+      <button id="det-hide-btn" class="btn btn-danger" title="仅从监控页面移除，不会删除 Antigravity 真实会话或日志">删除此页面</button>
+    </div>
+
+    <section class="pipeline">
+      <div id="st-neon" class="stage">
+        <div class="stage-head"><span class="stage-name">1. 总指挥 · Coordinator</span><span class="stage-state" id="st-neon-s">待命</span></div>
+        <div class="stage-sub" id="st-neon-sub">读规范 / 规划 / 审核</div>
+      </div>
+      <div id="st-astra" class="stage">
+        <div class="stage-head"><span class="stage-name">2. Coder 编码</span><span class="stage-state" id="st-astra-s">空闲</span></div>
+        <div class="stage-sub">首写 high · 追改 medium</div>
+      </div>
+      <div id="st-ssh" class="stage">
+        <div class="stage-head"><span class="stage-name">3. SSH 超算 / Relay 接力</span><span class="stage-state" id="st-ssh-s">未激活</span></div>
+        <div class="stage-sub">--ssh 远端执行 · 长等待交 --relay (max)</div>
+      </div>
+      <div id="st-sol" class="stage">
+        <div class="stage-head"><span class="stage-name">4. Reviewer 审测</span><span class="stage-state" id="st-sol-s">空闲</span></div>
+        <div class="stage-sub">--test (low) / 只读 --review (medium)</div>
+      </div>
+    </section>
+
+    <section class="kpi-row-4">
+      <div class="kpi"><div class="kpi-label">GPT 净耗 Token（去重）</div><div id="det-gpt-tok" class="kpi-val">0</div><div id="det-gpt-tok-sub" class="kpi-sub">Coder 0 · Reviewer 0</div></div>
+      <div class="kpi"><div class="kpi-label">GPT 总处理量 · 轮次</div><div id="det-gpt-gross" class="kpi-val">0</div><div id="det-gpt-gross-sub" class="kpi-sub">0 轮 · 峰值 0 · 失效 0</div></div>
+      <div class="kpi"><div class="kpi-label">主 Agent（新输入+输出）</div><div id="det-neon-tok" class="kpi-val">0</div><div id="det-neon-tok-sub" class="kpi-sub">输入 0 · 输出 0 · 缓存 0</div></div>
+      <div class="kpi"><div class="kpi-label">GPT 累计耗时与调用</div><div id="det-gpt-time" class="kpi-val">0s</div><div id="det-gpt-time-sub" class="kpi-sub">调用 0 次 · SSH 0 次</div></div>
+    </section>
+
+    <section id="det-steps-card" class="card" style="display:none;">
+      <div class="card-title">
+        <span>主 Agent 当前计划步骤</span>
+        <span id="det-focus" class="badge"></span>
+      </div>
+      <div id="det-steps" class="steps-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>本会话正在运行的任务（Coder / Reviewer / Relay，最新命令置顶）</span>
+        <span id="det-active-count" class="badge">0 个活跃</span>
+      </div>
+      <div id="det-active-container"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>本会话历史 askgpt 调用（点击任意一行看命令流与汇报）</span>
+        <span id="det-hist-count" class="badge">0 条</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>命令</th><th>模型</th><th>档位</th><th>SSH</th><th>耗时</th><th>Tokens</th><th>状态</th><th>目标目录</th></tr></thead>
+          <tbody id="det-hist-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>本会话 Coder 预警与熔断历史（永久保存，点击查看完整解决办法）</span>
+        <span id="det-alerts-count" class="badge">0 条</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>级别</th><th>命令</th><th>触发原因摘要</th><th>最终实施的解决方法</th><th>操作</th></tr></thead>
+          <tbody id="det-alerts-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Shared History Inspector Drawer -->
+  <section id="inspector-card" class="card" style="display:none;">
+    <div class="card-title">
+      <span id="insp-title">任务详情</span>
+      <button id="insp-close" class="btn">关闭</button>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-tab="cmds">执行命令流（最新在上）</button>
+      <button class="tab" data-tab="md">GPT 最终汇报</button>
+      <button class="tab" data-tab="raw">过程日志末尾</button>
+    </div>
+    <div id="insp-body"></div>
+  </section>
+</div>
+
+<!-- Astra Guardrail Remediation Modal -->
+<div id="alert-modal" class="modal-backdrop">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div>
+        <h3 id="modal-title" class="modal-title">⛔ Coder 危险操作已自动熔断终止</h3>
+        <div id="modal-meta" class="modal-meta"></div>
+      </div>
+      <button id="modal-x" class="card-del" title="关闭弹窗">×</button>
+    </div>
+    <div style="font-size:12.5px; font-weight:600; color:var(--text);">触发的危险红线：</div>
+    <div id="modal-triggers" class="trigger-list"></div>
+    <div style="font-size:12.5px; font-weight:600; color:var(--text);">✅ 最终实际实施的解决方法（基于真实执行日志自动追踪）：</div>
+    <div id="modal-resolution"></div>
+    <div class="warn-banner" style="margin:0 0 12px;">⚠ 提示：终止本地进程不会取消已提交的远端 Slurm 作业，请按 manifest.json 中的 run-id / JobID 对账远端状态。</div>
+    <div style="font-size:12.5px; font-weight:600; color:var(--text);">触发时系统推荐的备选方案（仅供参考或复制命令）：</div>
+    <div id="modal-solutions" class="sol-list"></div>
+    <div class="modal-foot">
+      <button id="modal-goto-conv" class="btn" style="display:none;">跳转该会话子页</button>
+      <button id="modal-ack" class="btn active">我已知晓，关闭弹窗</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let paused = false;
+let latestState = null;
+let convFilter = 'all';
+let currentConvId = null;
+let selectedRow = null;
+let inspTab = 'cmds';
+let inspData = null;
+let activeModalAlert = null;
+let lastAutoPopupId = null;
+const locallyDismissedIds = new Set();
+
+function fmtSec(s) {
+  s = Math.max(0, Math.floor(Number(s) || 0));
+  const m = Math.floor(s / 60), r = s % 60;
+  return m > 0 ? `${m}m ${String(r).padStart(2,'0')}s` : `${r}s`;
+}
+function fmtTok(n) {
+  n = Math.max(0, Math.floor(Number(n) || 0));
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+  return String(n);
+}
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function effortBadge(eff) {
+  const cls = (eff === 'max' || eff === 'xhigh') ? 'b-max' : eff === 'high' ? 'b-high' : eff === 'low' ? 'b-low' : 'b-med';
+  return el('span', 'badge ' + cls, eff || '-');
+}
+
+function renderCommands(cmds) {
+  const box = el('div', 'cmd-list');
+  if (!cmds || !cmds.length) {
+    box.appendChild(el('div', 'empty', '暂未解析到 shell 命令（模型思考中或纯文本回复）'));
+    return box;
+  }
+  cmds.forEach(c => {
+    const row = el('div', 'cmd-row');
+    const head = el('div', 'cmd-head');
+    const icon = c.status === 'running' ? '⟳' : c.status === 'ok' ? '✓' : '✗';
+    const st = el('span', '', icon);
+    st.style.color = c.status === 'running' ? 'var(--primary)' : c.status === 'ok' ? 'var(--ok)' : 'var(--err)';
+    const seq = el('span', 'cmd-dur', `#${c.seq || ''}`);
+    const tag = el('span', 'cmd-tag ' + c.tag, c.tag);
+    const desc = el('span', 'cmd-desc', c.desc || '执行命令');
+    const dur = el('span', 'cmd-dur',
+      c.duration_ms != null ? (c.duration_ms >= 1000 ? (c.duration_ms/1000).toFixed(1)+'s' : c.duration_ms+'ms')
+      : (c.status === 'running' ? '运行中' : '已完成'));
+    head.append(st, seq, tag, desc, dur);
+    const raw = el('div', 'cmd-raw', c.cmd);
+    raw.title = c.cmd;
+    row.append(head, raw);
+    box.appendChild(row);
+  });
+  return box;
+}
+
+function renderJobCard(j) {
+  const box = el('div', 'active-job');
+  const meta = el('div', 'job-meta');
+  const badges = el('div', 'job-badges');
+  badges.appendChild(el('span', 'badge', j.cmd));
+  badges.appendChild(el('span', 'badge', j.model));
+  badges.appendChild(effortBadge(j.effort));
+  if (j.ssh) badges.appendChild(el('span', 'badge b-ssh', 'SSH'));
+  if (j.ephemeral) badges.appendChild(el('span', 'badge', '临时会话'));
+  badges.appendChild(el('span', 'badge', `PID ${j.pid}`));
+  if (j.force) badges.appendChild(el('span', 'badge b-ssh', '--force 放行'));
+  if (j.rollout && j.rollout.found) {
+    const ro = j.rollout;
+    const th = (latestState && latestState.guard_thresholds) || {};
+    const tWarn = th.turns_warn || 75;
+    const cWarn = th.ctx_warn || 145000;
+    const luWarn = th.large_uncached_warn || 2;
+    const warn = ro.turns >= tWarn || ro.max_ctx >= cWarn || (ro.large_uncached_turns || 0) >= luWarn;
+    const rb = el('span', 'badge ' + (warn ? 'b-ssh' : 'b-live'), `${ro.turns} 轮 · 上下文 ${fmtTok(ro.max_ctx)} · 毛 ${fmtTok(ro.gross_tokens)}`);
+    rb.title = `实时底层统计：非缓存 ${(ro.uncached_tokens||0).toLocaleString()} + 输出 ${(ro.output_tokens||0).toLocaleString()}，大额非缓存输入 ${ro.large_uncached_turns || 0} 次`;
+    badges.appendChild(rb);
+  }
+  const rightMeta = el('div', 'controls');
+  if (j.cmd === 'work' || j.cmd === 'resume' || j.cmd === 'explore-coder' || j.cmd === 'explore-astra') {
+    const killBtn = el('button', 'btn btn-danger', '立即终止');
+    killBtn.title = '立刻终止此 Coder 进程并弹出解决办法';
+    killBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      killJob(j.pid);
+    });
+    rightMeta.appendChild(killBtn);
+  }
+  const timer = el('span', 'timer', `⏱ ${fmtSec(j.elapsed_sec)}`);
+  rightMeta.appendChild(timer);
+  meta.append(badges, rightMeta);
+  box.appendChild(meta);
+
+  if (j.guard && j.guard.level === 'warn' && j.guard.triggers && j.guard.triggers.length) {
+    const wb = el('div', 'warn-banner');
+    const txt = j.guard.triggers.map(t => t.message).join('；');
+    wb.appendChild(el('span', '', `⚠ Coder 风险预警：${txt}`));
+    const kb = el('button', 'btn btn-danger', '立即终止并看方案');
+    kb.addEventListener('click', () => killJob(j.pid));
+    wb.appendChild(kb);
+    box.appendChild(wb);
+  }
+
+  box.appendChild(el('div', 'stage-sub', `目录：${j.dir}` + (j.parsed.session_id ? `  |  会话：${j.parsed.session_id}` : '')));
+  if (j.parsed.last_note) {
+    const note = el('div', 'stage-sub', `最新进展：${j.parsed.last_note}`);
+    note.style.marginTop = '4px';
+    note.style.color = 'var(--text)';
+    box.appendChild(note);
+  }
+  box.appendChild(renderCommands(j.parsed.commands));
+  if (j.parsed.tail) {
+    const details = document.createElement('details');
+    const sum = document.createElement('summary');
+    sum.textContent = `展开实时原始日志（共 ${j.parsed.total_commands || 0} 条命令）`;
+    sum.style.cursor = 'pointer'; sum.style.fontSize = '12px'; sum.style.color = 'var(--muted)';
+    details.appendChild(sum);
+    details.appendChild(el('pre', 'log-box', j.parsed.tail));
+    box.appendChild(details);
+  }
+  return box;
+}
+
+function renderHistoryRows(tbody, rows) {
+  tbody.innerHTML = '';
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', 'empty', '暂无记录'); td.colSpan = 9;
+    tr.appendChild(td); tbody.appendChild(tr); return;
+  }
+  rows.forEach(r => {
+    const tr = document.createElement('tr');
+    if (selectedRow && selectedRow.log_name === r.log_name) tr.classList.add('selected');
+    tr.appendChild(el('td', '', (r.timestamp || '').replace('T', ' ').slice(0, 19)));
+    const tdCmd = document.createElement('td'); tdCmd.appendChild(el('span', 'badge', r.cmd)); tr.appendChild(tdCmd);
+    tr.appendChild(el('td', '', r.model));
+    const tdEff = document.createElement('td'); tdEff.appendChild(effortBadge(r.effort)); tr.appendChild(tdEff);
+    const tdSsh = document.createElement('td'); tdSsh.appendChild(r.ssh ? el('span', 'badge b-ssh', 'SSH') : el('span', 'stage-sub', '-')); tr.appendChild(tdSsh);
+    tr.appendChild(el('td', '', fmtSec(r.duration_sec)));
+    const showTok = r.delta_tokens != null ? r.delta_tokens : r.tokens;
+    const tokLabel = showTok ? ((r.is_resume_delta ? '+' : '') + fmtTok(showTok)) : '-';
+    const tdTok = el('td', '', tokLabel);
+    if (r.tokens) {
+      tdTok.title = r.is_resume_delta
+        ? `本轮增量 +${(r.delta_tokens||0).toLocaleString()} tokens（会话累计 ${r.tokens.toLocaleString()}）`
+        : `${r.tokens.toLocaleString()} tokens`;
+    }
+    tr.appendChild(tdTok);
+    const tdSt = document.createElement('td');
+    tdSt.appendChild(el('span', 'badge ' + (r.exit_code === 0 ? 'b-ok' : 'b-err'), r.exit_code === 0 ? 'OK' : `ERR ${r.exit_code}`));
+    tr.appendChild(tdSt);
+    const tdDir = el('td', 'dir-cell', r.dir); tdDir.title = r.dir; tr.appendChild(tdDir);
+    tr.addEventListener('click', () => inspectRow(r));
+    tbody.appendChild(tr);
+  });
+}
+
+function renderOverview(data) {
+  document.getElementById('kpi-active-convs').textContent = data.stats.active_convs;
+  document.getElementById('kpi-convs-sub').textContent = `共 ${data.stats.total_convs} 个可见会话 · 调用 ${data.stats.ok_calls}/${data.stats.fail_calls}`;
+  document.getElementById('kpi-active-jobs').textContent = data.stats.active_jobs || 0;
+  document.getElementById('kpi-ssh-sub').textContent = `SSH 超算 ${data.stats.ssh_calls} 次`;
+  const gptTokEl = document.getElementById('kpi-gpt-tok');
+  gptTokEl.textContent = fmtTok(data.stats.gpt_tokens);
+  gptTokEl.title = `去重净耗（非缓存输入+输出）：${(data.stats.gpt_tokens || 0).toLocaleString()} tokens`;
+  document.getElementById('kpi-gpt-tok-sub').textContent =
+    `Coder ${fmtTok(data.stats.gpt_astra_tokens)} · Reviewer ${fmtTok(data.stats.gpt_sol_tokens)} · Relay ${fmtTok(data.stats.gpt_luna_tokens)}`;
+  const grossEl = document.getElementById('kpi-gpt-gross');
+  grossEl.textContent = fmtTok(data.stats.gpt_gross_tokens);
+  grossEl.title = `总毛处理量（含缓存读取，仅用于定位重复上下文重放，非套餐额度换算率）：${(data.stats.gpt_gross_tokens || 0).toLocaleString()} tokens`;
+  const grossSub = document.getElementById('kpi-gpt-gross-sub');
+  grossSub.textContent = `${data.stats.gpt_turns || 0} 轮 · 大额非缓存 ${data.stats.gpt_large_uncached || 0} 次`;
+  grossSub.style.color = (data.stats.gpt_large_uncached || 0) >= 3 ? 'var(--warn)' : 'var(--muted)';
+  const neonTokEl = document.getElementById('kpi-neon-tok');
+  neonTokEl.textContent = fmtTok(data.stats.neon_eff_tokens);
+  neonTokEl.title = `新输入 ${(data.stats.neon_input_tokens || 0).toLocaleString()} + 输出 ${(data.stats.neon_output_tokens || 0).toLocaleString()}`;
+  document.getElementById('kpi-neon-tok-sub').textContent = `缓存命中 ${fmtTok(data.stats.neon_cache_tokens)}`;
+
+  const restoreBtn = document.getElementById('restore-hidden-btn');
+  const hiddenList = data.hidden_convs || [];
+  if (hiddenList.length) {
+    restoreBtn.style.display = 'inline-block';
+    restoreBtn.textContent = `恢复已移出 (${hiddenList.length})`;
+  } else {
+    restoreBtn.style.display = 'none';
+  }
+
+  const grid = document.getElementById('conv-grid');
+  grid.innerHTML = '';
+  const list = data.conversations.filter(c => convFilter === 'all' || c.is_running);
+  if (!list.length) {
+    grid.appendChild(el('div', 'empty', convFilter === 'running' ? '当前没有运行中的 cogpt 会话' : '暂未检测到 cogpt 会话'));
+  } else {
+    list.forEach(c => {
+      const card = el('div', 'conv-card' + (c.is_running ? ' live' : ''));
+      const head = el('div', 'conv-head');
+      head.appendChild(el('h3', 'conv-title', c.title));
+      const headRight = el('div', 'conv-head-right');
+      const badgeCls = c.active_jobs.length
+        ? (['work', 'resume', 'explore-coder', 'explore-astra'].includes(c.active_jobs[0].cmd) ? 'b-live'
+           : (['relay', 'luna'].includes(c.active_jobs[0].cmd) || (c.active_jobs[0].model || '').includes('luna') ? 'b-luna' : 'b-sol'))
+        : (c.is_running ? 'b-live' : '');
+      headRight.appendChild(el('span', 'badge ' + badgeCls, c.phase_label));
+      const delBtn = el('button', 'card-del', '×');
+      delBtn.title = '从监控页移除该会话（不删除真实会话与日志）';
+      delBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        hideConversation(c.id);
+      });
+      headRight.appendChild(delBtn);
+      head.appendChild(headRight);
+      card.appendChild(head);
+
+      const dirText = c.dirs.length ? c.dirs.join(' · ') : `会话 ID: ${c.id.slice(0, 8)}`;
+      card.appendChild(el('div', 'conv-sub', dirText));
+
+      if (c.active_jobs.length) {
+        const j = c.active_jobs[0];
+        const topCmd = (j.parsed.commands && j.parsed.commands[0]) || null;
+        const box = el('div', 'conv-latest');
+        const topLine = el('div', 'job-meta');
+        topLine.style.marginBottom = '4px';
+        const bWrap = el('div', 'job-badges');
+        bWrap.appendChild(el('span', 'badge', j.model));
+        bWrap.appendChild(effortBadge(j.effort));
+        if (j.ssh) bWrap.appendChild(el('span', 'badge b-ssh', 'SSH'));
+      if (j.ephemeral) bWrap.appendChild(el('span', 'badge', '临时'));
+        topLine.append(bWrap, el('span', 'timer', `⏱ ${fmtSec(j.elapsed_sec)}`));
+        box.appendChild(topLine);
+        if (topCmd) {
+          const descLine = el('div', '', `当前动作：[${topCmd.tag}] ${topCmd.desc || '执行命令'}`);
+          descLine.style.fontWeight = '500';
+          descLine.style.fontSize = '13px';
+          const cmdSub = el('div', 'stage-sub', topCmd.cmd.slice(0, 110));
+          cmdSub.style.fontFamily = 'var(--font-mono)';
+          cmdSub.style.fontSize = '12.5px';
+          cmdSub.style.marginTop = '2px';
+          cmdSub.title = topCmd.cmd;
+          box.append(descLine, cmdSub);
+        } else {
+          box.appendChild(el('div', 'stage-sub', `当前进展：${(j.parsed.last_note || '执行中...').slice(0, 120)}`));
+        }
+        if (j.guard && j.guard.level === 'warn' && j.guard.triggers && j.guard.triggers.length) {
+          const wb = el('div', 'warn-banner');
+          wb.appendChild(el('span', '', `⚠ ${j.guard.triggers[0].message}`));
+          const kb = el('button', 'btn btn-danger', '终止');
+          kb.addEventListener('click', (ev) => { ev.stopPropagation(); killJob(j.pid); });
+          wb.appendChild(kb);
+          box.appendChild(wb);
+        }
+        card.appendChild(box);
+      } else if (c.focus || c.last_msg) {
+        card.appendChild(el('div', 'conv-latest', c.focus ? `当前焦点：${c.focus}` : c.last_msg));
+      }
+
+      const foot = el('div', 'conv-footer');
+      const doneSteps = (c.steps || []).filter(s => s.status === 'done').length;
+      const stepStr = c.steps && c.steps.length ? `步骤 ${doneSteps}/${c.steps.length} · ` : '';
+      const gptStr = c.gpt_turns ? `GPT ${c.gpt_turns}轮/${fmtTok(c.gpt_gross_tokens)}(净${fmtTok(c.gpt_tokens)})` : `GPT ${fmtTok(c.gpt_tokens)}`;
+      const alStr = (c.alerts && c.alerts.length) ? ` · 预警 ${c.alerts.length}` : '';
+      const footLeft = el('span', '', `${stepStr}${gptStr} · 主Agent ${fmtTok(c.neon_eff_tokens)}${alStr}`);
+      footLeft.title = `GPT去重净耗: ${(c.gpt_tokens||0).toLocaleString()} (Coder ${(c.gpt_astra_tokens||0).toLocaleString()} / Reviewer ${(c.gpt_sol_tokens||0).toLocaleString()} / Relay ${(c.gpt_luna_tokens||0).toLocaleString()}) · 毛处理 ${(c.gpt_gross_tokens||0).toLocaleString()} · ${c.gpt_turns||0} 轮 · 峰值上下文 ${fmtTok(c.gpt_max_ctx)} · 大额非缓存 ${c.gpt_large_uncached||0} 次 | Neon: 新输入 ${(c.neon_input_tokens||0).toLocaleString()} + 输出 ${(c.neon_output_tokens||0).toLocaleString()} (缓存 ${(c.neon_cache_tokens||0).toLocaleString()})`;
+      foot.appendChild(footLeft);
+      foot.appendChild(el('span', '', '点击进入子页面 →'));
+      card.appendChild(foot);
+
+      card.addEventListener('click', () => { window.location.hash = `#/conv/${c.id}`; });
+      grid.appendChild(card);
+    });
+  }
+
+  const uCard = document.getElementById('unassigned-card');
+  const uRows = data.unassigned_history || [];
+  if (uRows.length) {
+    uCard.style.display = 'block';
+    document.getElementById('unassigned-count').textContent = `${uRows.length} 条`;
+    renderHistoryRows(document.getElementById('unassigned-body'), uRows.slice(0, 15));
+  } else {
+    uCard.style.display = 'none';
+  }
+}
+
+function renderDetail(data, cid) {
+  const c = data.conversations.find(x => x.id === cid);
+  if (!c) {
+    document.getElementById('det-title').textContent = '未找到该会话';
+    return;
+  }
+  document.getElementById('det-title').textContent = c.title;
+  document.getElementById('det-phase').textContent = c.phase_label;
+  document.getElementById('det-id').textContent = `ID: ${c.id.slice(0, 8)}` + (c.dirs.length ? ` · ${c.dirs[0]}` : '');
+
+  // Pipeline for THIS conversation
+  const sNeon = document.getElementById('st-neon');
+  const sAstra = document.getElementById('st-astra');
+  const sSsh = document.getElementById('st-ssh');
+  const sSol = document.getElementById('st-sol');
+  [sNeon, sAstra, sSsh, sSol].forEach(x => x.className = 'stage');
+
+  const act = c.active_jobs || [];
+  const hasAstra = act.some(j => ['work', 'resume', 'explore-coder', 'explore-astra'].includes(j.cmd) || (j.model || '').includes('astra'));
+  const hasLuna = act.some(j => ['relay', 'luna'].includes(j.cmd) || (j.model || '').includes('luna'));
+  const hasSol = act.some(j => ['test','review','recheck','explore','image','research','check'].includes(j.cmd));
+  const hasSsh = act.some(j => j.ssh === 1) || hasLuna;
+
+  document.getElementById('st-neon-s').textContent = c.is_running ? (act.length ? '后台调度中' : '运行中') : '待命';
+  document.getElementById('st-neon-sub').textContent = c.focus || '读规范 / 规划 / 审核';
+  if (c.is_running) sNeon.classList.add('active');
+  document.getElementById('st-astra-s').textContent = hasAstra ? '运行中' : '空闲';
+  if (hasAstra) sAstra.classList.add('active');
+  document.getElementById('st-ssh-s').textContent = hasLuna ? 'Relay (max) 接力中' : (hasSsh ? '远端执行中' : '未激活');
+  if (hasSsh) sSsh.classList.add('active-ssh');
+  document.getElementById('st-sol-s').textContent = hasSol ? '运行中' : '空闲';
+  if (hasSol) sSol.classList.add('active-sol');
+
+  // Token & Health summary strip for THIS conversation
+  const detGptEl = document.getElementById('det-gpt-tok');
+  detGptEl.textContent = fmtTok(c.gpt_tokens);
+  detGptEl.title = `去重净耗（非缓存输入+输出）：${(c.gpt_tokens || 0).toLocaleString()} tokens`;
+  document.getElementById('det-gpt-tok-sub').textContent =
+    `Coder ${fmtTok(c.gpt_astra_tokens)} · Reviewer ${fmtTok(c.gpt_sol_tokens)} · Relay ${fmtTok(c.gpt_luna_tokens)}`;
+  const detGrossEl = document.getElementById('det-gpt-gross');
+  detGrossEl.textContent = fmtTok(c.gpt_gross_tokens);
+  detGrossEl.title = `总毛处理量（含缓存读取，仅用于定位重复上下文重放，非套餐额度换算率）：${(c.gpt_gross_tokens || 0).toLocaleString()} tokens`;
+  const detGrossSub = document.getElementById('det-gpt-gross-sub');
+  detGrossSub.textContent = `${c.gpt_turns || 0} 轮 · 峰值 ${fmtTok(c.gpt_max_ctx)} · 大额非缓存 ${c.gpt_large_uncached || 0} 次`;
+  detGrossSub.style.color = ((c.gpt_large_uncached || 0) >= 2 || (c.gpt_max_ctx || 0) >= 120000) ? 'var(--warn)' : 'var(--muted)';
+  const detNeonEl = document.getElementById('det-neon-tok');
+  detNeonEl.textContent = fmtTok(c.neon_eff_tokens);
+  detNeonEl.title = `新输入 ${(c.neon_input_tokens || 0).toLocaleString()} + 输出 ${(c.neon_output_tokens || 0).toLocaleString()} | 缓存命中 ${(c.neon_cache_tokens || 0).toLocaleString()}`;
+  document.getElementById('det-neon-tok-sub').textContent = `输入 ${fmtTok(c.neon_input_tokens)} · 输出 ${fmtTok(c.neon_output_tokens)} · 缓存 ${fmtTok(c.neon_cache_tokens)}`;
+  document.getElementById('det-gpt-time').textContent = fmtSec(c.total_gpt_sec);
+  document.getElementById('det-gpt-time-sub').textContent = `调用 ${c.history_count} 次 · SSH ${c.ssh_count || 0} 次`;
+
+  // Neon Steps
+  const stepsCard = document.getElementById('det-steps-card');
+  const stepsEl = document.getElementById('det-steps');
+  if (c.steps && c.steps.length) {
+    stepsCard.style.display = 'block';
+    document.getElementById('det-focus').textContent = c.focus || `${c.steps.filter(s=>s.status==='done').length}/${c.steps.length} 完成`;
+    stepsEl.innerHTML = '';
+    c.steps.forEach(s => {
+      const ico = s.status === 'done' ? '✓' : s.status === 'in_progress' ? '⟳' : s.status === 'failed' ? '✗' : '○';
+      stepsEl.appendChild(el('span', 'step-chip ' + (s.status || ''), `${ico} ${s.title}`));
+    });
+  } else {
+    stepsCard.style.display = 'none';
+  }
+
+  // Active jobs for THIS conversation
+  document.getElementById('det-active-count').textContent = `${act.length} 个活跃`;
+  const aWrap = document.getElementById('det-active-container');
+  aWrap.innerHTML = '';
+  if (!act.length) {
+    aWrap.appendChild(el('div', 'empty', '该会话当前没有运行中的 Coder / Reviewer / Relay 后台任务'));
+  } else {
+    act.forEach(j => aWrap.appendChild(renderJobCard(j)));
+  }
+
+  // Per-conversation Astra alerts & remediation history
+  const detAlerts = c.alerts || [];
+  document.getElementById('det-alerts-count').textContent = `${detAlerts.length} 条`;
+  const alBody = document.getElementById('det-alerts-body');
+  alBody.innerHTML = '';
+  if (!detAlerts.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', 'empty', '本会话暂无 Coder 预警或熔断记录');
+    td.colSpan = 6;
+    tr.appendChild(td);
+    alBody.appendChild(tr);
+  } else {
+    const resBadgeCls = (st) => st === 'applied' ? 'b-ok' : (st === 'running' ? 'b-live' : (st === 'failed' ? 'b-err' : 'b-ssh'));
+    detAlerts.forEach(al => {
+      const tr = document.createElement('tr');
+      const tsStr = al.ts ? new Date(al.ts * 1000).toLocaleString() : '-';
+      tr.appendChild(el('td', '', tsStr));
+      const tdLv = document.createElement('td');
+      const isWarn = al.level === 'warn' || al.action === 'warning';
+      const lbl = isWarn ? '🟡 预警' : (al.action === 'blocked' ? '🔴 拦截' : '🔴 熔断终止');
+      tdLv.appendChild(el('span', 'badge ' + (isWarn ? 'b-ssh' : 'b-err'), lbl));
+      tr.appendChild(tdLv);
+      const tdCmd = document.createElement('td');
+      tdCmd.appendChild(el('span', 'badge', al.cmd || '-'));
+      tr.appendChild(tdCmd);
+      const reasonTxt = (al.triggers || []).map(t => t.message).join('；') || '-';
+      const tdReas = el('td', '', reasonTxt);
+      tdReas.style.whiteSpace = 'normal';
+      tdReas.style.wordBreak = 'break-word';
+      tdReas.style.minWidth = '180px';
+      tdReas.title = reasonTxt;
+      tr.appendChild(tdReas);
+      const tdRes = document.createElement('td');
+      tdRes.style.whiteSpace = 'normal';
+      tdRes.style.minWidth = '190px';
+      const res = al.resolution || { status: 'pending', badge: '待追踪', short_note: '-', summary: '' };
+      tdRes.appendChild(el('span', 'badge ' + resBadgeCls(res.status), res.badge || '待追踪'));
+      if (res.short_note) tdRes.appendChild(el('div', 'res-cell-note', res.short_note));
+      tdRes.title = res.summary || res.short_note || '';
+      tr.appendChild(tdRes);
+      const tdOp = document.createElement('td');
+      const vbtn = el('button', 'btn', '查看详情');
+      vbtn.addEventListener('click', (ev) => { ev.stopPropagation(); openAlertModal(al); });
+      tdOp.appendChild(vbtn);
+      tr.appendChild(tdOp);
+      tr.addEventListener('click', () => openAlertModal(al));
+      alBody.appendChild(tr);
+    });
+  }
+
+  // History for THIS conversation
+  document.getElementById('det-hist-count').textContent = `${c.history.length} 条`;
+  renderHistoryRows(document.getElementById('det-hist-body'), c.history);
+}
+
+function applyRoute() {
+  const h = window.location.hash || '#/';
+  const m = h.match(/^#\/conv\/([0-9a-fA-F-]+)$/);
+  currentConvId = m ? m[1] : null;
+  document.getElementById('view-overview').style.display = currentConvId ? 'none' : 'block';
+  document.getElementById('view-detail').style.display = currentConvId ? 'block' : 'none';
+  if (latestState) {
+    if (currentConvId) renderDetail(latestState, currentConvId);
+    else renderOverview(latestState);
+  }
+}
+
+async function inspectRow(row) {
+  selectedRow = row;
+  document.getElementById('inspector-card').style.display = 'block';
+  document.getElementById('insp-title').textContent = `${row.cmd} · ${row.model} (${row.effort}) · ${fmtSec(row.duration_sec)} · ${row.log_name}`;
+  const res = await fetch(`/api/inspect?log=${encodeURIComponent(row.log_name)}&md=${encodeURIComponent(row.md_name || '')}`);
+  inspData = await res.json();
+  renderInspector();
+  document.getElementById('inspector-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderInspector() {
+  const body = document.getElementById('insp-body');
+  body.innerHTML = '';
+  if (!inspData) return;
+  if (inspTab === 'cmds') body.appendChild(renderCommands(inspData.parsed.commands));
+  else if (inspTab === 'md') body.appendChild(el('pre', 'log-box', inspData.md || '（无 .md 最终汇报文件）'));
+  else body.appendChild(el('pre', 'log-box', inspData.parsed.tail || '（日志为空）'));
+}
+
+function openAlertModal(al) {
+  if (!al) return;
+  activeModalAlert = al;
+  const modal = document.getElementById('alert-modal');
+  const isWarn = al.level === 'warn' || al.action === 'warning';
+  const isBlocked = al.action === 'blocked';
+  const titleEl = document.getElementById('modal-title');
+  titleEl.textContent = isWarn
+    ? '⚠ Coder 风险预警记录（仅提醒，未终止）'
+    : (isBlocked ? '⛔ Coder 危险 --resume 已被熔断拦截' : '⛔ Coder 危险操作已立即终止');
+  titleEl.style.color = isWarn ? 'var(--warn)' : 'var(--err)';
+  const tsStr = al.ts ? new Date(al.ts * 1000).toLocaleString() : '';
+  document.getElementById('modal-meta').textContent =
+    `会话：${al.conv_title || '未归属'} · 命令：${al.cmd || '-'} · PID：${al.pid || '-'} · 时间：${tsStr}`;
+
+  const tWrap = document.getElementById('modal-triggers');
+  tWrap.innerHTML = '';
+  const trigs = al.triggers && al.triggers.length ? al.triggers : [{ message: '用户手动触发紧急终止' }];
+  trigs.forEach(t => {
+    tWrap.appendChild(el('div', 'trigger-item', `• ${t.message}`));
+  });
+
+  const rWrap = document.getElementById('modal-resolution');
+  rWrap.innerHTML = '';
+  const res = al.resolution || { status: 'pending', badge: '待追踪', summary: '暂未追踪到后续实际执行记录。', followups: [] };
+  const rCard = el('div', 'res-card ' + (res.status || 'pending'));
+  const rHead = el('div', 'res-head');
+  const rBadgeCls = res.status === 'applied' ? 'b-ok' : (res.status === 'running' ? 'b-live' : (res.status === 'failed' ? 'b-err' : 'b-ssh'));
+  rHead.appendChild(el('span', 'badge ' + rBadgeCls, res.badge || '待追踪'));
+  if (res.cur_summary) rHead.appendChild(el('span', 'stage-sub', res.cur_summary));
+  rCard.appendChild(rHead);
+  rCard.appendChild(el('div', 'res-summary', res.summary || '暂未追踪到后续实际执行记录。'));
+  if (res.followups && res.followups.length) {
+    const sList = el('div', 'res-steps');
+    res.followups.forEach((f, idx) => {
+      const row = el('div', 'res-step');
+      const statusTxt = f.is_live ? `运行中 · ${f.duration_text}` : `rc=${f.exit_code} · ${f.duration_text}`;
+      row.appendChild(el('span', '', `实际步骤 ${idx + 1}：${f.short}（${statusTxt}）`));
+      if (f.log_name) {
+        const lbtn = el('button', 'btn', '查看此次日志');
+        lbtn.addEventListener('click', () => {
+          closeAlertModal(false);
+          inspectRow({
+            cmd: f.cmd, model: f.model, effort: f.effort,
+            duration_sec: f.duration_sec, log_name: f.log_name, md_name: f.md_name || '',
+          });
+        });
+        row.appendChild(lbtn);
+      }
+      sList.appendChild(row);
+    });
+    rCard.appendChild(sList);
+  }
+  rWrap.appendChild(rCard);
+
+  const sWrap = document.getElementById('modal-solutions');
+  sWrap.innerHTML = '';
+  (al.solutions || []).forEach((s, idx) => {
+    const sc = el('div', 'sol-card');
+    sc.appendChild(el('div', 'sol-title', `${idx + 1}. ${s.title}`));
+    sc.appendChild(el('div', 'sol-detail', s.detail));
+    if (s.cmd) {
+      const crow = el('div', 'sol-cmd-row');
+      crow.appendChild(el('span', 'sol-cmd-text', s.cmd));
+      const cbtn = el('button', 'btn', '复制');
+      cbtn.addEventListener('click', () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(s.cmd).catch(() => {});
+        cbtn.textContent = '已复制';
+        setTimeout(() => { cbtn.textContent = '复制'; }, 1500);
+      });
+      crow.appendChild(cbtn);
+      sc.appendChild(crow);
+    }
+    sWrap.appendChild(sc);
+  });
+
+  const gotoBtn = document.getElementById('modal-goto-conv');
+  if (al.conv_id && currentConvId !== al.conv_id) {
+    gotoBtn.style.display = 'inline-block';
+  } else {
+    gotoBtn.style.display = 'none';
+  }
+  modal.style.display = '';
+  modal.classList.add('open');
+}
+
+async function closeAlertModal(acknowledge) {
+  const modal = document.getElementById('alert-modal');
+  const closingId = activeModalAlert && activeModalAlert.id ? activeModalAlert.id : '';
+  activeModalAlert = null;
+  modal.classList.remove('open');
+  modal.style.display = 'none';
+  if (acknowledge && closingId) {
+    locallyDismissedIds.add(closingId);
+    document.getElementById('alert-strip').style.display = 'none';
+    try {
+      await fetch('/api/alerts/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: closingId }),
+      });
+    } catch (e) {}
+  }
+  await poll();
+}
+
+async function killJob(pid) {
+  try {
+    const res = await fetch('/api/job/kill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid }),
+    });
+    const out = await res.json();
+    if (out && out.alert) {
+      lastAutoPopupId = out.alert.id;
+      openAlertModal(out.alert);
+    }
+    await poll();
+  } catch (e) {}
+}
+
+function renderGuardUi(data) {
+  const autoKill = !(data.guard_config && data.guard_config.auto_kill === false);
+  const gbtn = document.getElementById('guard-btn');
+  gbtn.textContent = autoKill ? '🛡 Coder 自动熔断：开' : '🛡 Coder 自动熔断：关';
+  gbtn.className = 'btn ' + (autoKill ? 'btn-guard-on' : 'btn-guard-off');
+
+  const alerts = data.alerts || [];
+  const unread = (data.unread_alerts || []).filter(a => !locallyDismissedIds.has(a.id));
+  const strip = document.getElementById('alert-strip');
+  const histBtn = document.getElementById('alert-hist-btn');
+  if (alerts.length) {
+    histBtn.style.display = 'inline-block';
+    histBtn.textContent = `熔断记录 (${alerts.length})`;
+  } else {
+    histBtn.style.display = 'none';
+  }
+  if (unread.length) {
+    strip.style.display = 'flex';
+    const top = unread[0];
+    const msg = (top.triggers && top.triggers[0]) ? top.triggers[0].message : '检测到 Coder 危险操作';
+    document.getElementById('alert-strip-text').textContent =
+      `⛔ 近期熔断（${unread.length} 条未读）：[${top.conv_title || '会话'}] ${msg}`;
+    if (top.id !== lastAutoPopupId && !activeModalAlert) {
+      lastAutoPopupId = top.id;
+      openAlertModal(top);
+    }
+  } else {
+    strip.style.display = 'none';
+  }
+}
+
+let quotaManualRefreshing = false;
+
+function fmtResetCountdown(resetsAt) {
+  if (!resetsAt) return '';
+  const delta = Math.max(0, Math.floor(resetsAt - Date.now() / 1000));
+  const d = Math.floor(delta / 86400);
+  const h = Math.floor((delta % 86400) / 3600);
+  const m = Math.floor((delta % 3600) / 60);
+  if (d > 0) return `${d}天${h}时后重置`;
+  if (h > 0) return `${h}时${m}分后重置`;
+  return `${m}分后重置`;
+}
+
+function renderQuotaUi(q) {
+  const pill = document.getElementById('quota-pill');
+  const lbl = document.getElementById('quota-label');
+  const fill = document.getElementById('quota-bar-fill');
+  const pct = document.getElementById('quota-pct');
+  const rst = document.getElementById('quota-reset');
+  const btn = document.getElementById('quota-refresh-btn');
+  if (!pill) return;
+  const spinning = quotaManualRefreshing || Boolean(q && q.refreshing);
+  btn.classList.toggle('spinning', spinning);
+  btn.disabled = spinning;
+
+  if (!q || !q.available || !q.weekly) {
+    lbl.textContent = 'Pro 周额度';
+    fill.style.width = '0%';
+    fill.className = 'quota-bar-fill';
+    pct.textContent = (q && q.mode === 'loading') ? '读取中...' : '暂不可读';
+    rst.textContent = '';
+    pill.title = (q && q.reason) ? `官方周额度直读：${q.reason}` : '点击右侧 ↻ 手动刷新官方周额度';
+    return;
+  }
+
+  const w = q.weekly;
+  const rem = Math.max(0, Math.min(100, Number(w.remaining_percent ?? (100 - (w.used_percent || 0)))));
+  const used = Math.max(0, Math.min(100, Number(w.used_percent ?? (100 - rem))));
+  const plan = String(q.plan_type || 'pro').toUpperCase();
+  lbl.textContent = `GPT 周额度`;
+  fill.style.width = `${rem}%`;
+  const lvCls = rem < 15 ? ' err' : (rem < 30 ? ' warn' : '');
+  fill.className = 'quota-bar-fill' + lvCls;
+  pct.className = 'quota-pct' + lvCls;
+  pct.textContent = `剩 ${rem}%`;
+  const cd = fmtResetCountdown(w.resets_at);
+  rst.textContent = cd ? `· ${cd}` : '';
+  const resetDt = w.resets_at ? new Date(w.resets_at * 1000).toLocaleString() : '未知';
+  const syncDt = q.fetched_at ? new Date(q.fetched_at * 1000).toLocaleTimeString() : '未知';
+  const allowTxt = q.ordinary_usage_allowed === false ? '受限' : '正常';
+  let tip = `GPT ${plan} 套餐官方周额度直读（仅周窗口，无 5h 窗口）\n本周剩余：${rem}%（已用 ${used}%）\n重置时间：${resetDt}（${cd || '未知'}）\n调用状态：${allowTxt} · 上次同步：${syncDt}`;
+  if (q.last_error) tip += `\n最近刷新提示：${q.last_error}`;
+  pill.title = tip;
+}
+
+async function refreshQuotaNow() {
+  if (quotaManualRefreshing) return;
+  quotaManualRefreshing = true;
+  renderQuotaUi(latestState && latestState.quota);
+  try {
+    const res = await fetch('/api/quota/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const d = await res.json();
+    if (d && d.quota) {
+      if (latestState) latestState.quota = d.quota;
+      renderQuotaUi(d.quota);
+    }
+  } catch (e) {
+  } finally {
+    quotaManualRefreshing = false;
+    renderQuotaUi(latestState && latestState.quota);
+  }
+}
+
+async function poll() {
+  if (paused) return;
+  try {
+    const res = await fetch('/api/state', { cache: 'no-store' });
+    latestState = await res.json();
+    const dot = document.getElementById('status-dot');
+    const txt = document.getElementById('status-text');
+    const totLive = latestState.stats.active_jobs || 0;
+    dot.className = 'dot' + (totLive ? ' busy' : '');
+    txt.textContent = totLive
+      ? `实时监控中 · ${totLive} 个任务运行`
+      : `已连接 · ${new Date().toLocaleTimeString()}`;
+    renderQuotaUi(latestState.quota);
+    renderGuardUi(latestState);
+    applyRoute();
+  } catch (e) {
+    document.getElementById('status-dot').className = 'dot paused';
+    document.getElementById('status-text').textContent = '连接断开，重试中...';
+  }
+}
+
+async function hideConversation(cid) {
+  if (!cid) return;
+  try {
+    await fetch('/api/conv/hide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: cid }),
+    });
+    if (currentConvId === cid) {
+      document.getElementById('inspector-card').style.display = 'none';
+      window.location.hash = '#/';
+    }
+    await poll();
+  } catch (e) {}
+}
+
+async function restoreAllHidden() {
+  try {
+    await fetch('/api/conv/unhide_all', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    await poll();
+  } catch (e) {}
+}
+
+window.addEventListener('hashchange', applyRoute);
+document.getElementById('back-btn').addEventListener('click', () => {
+  window.location.hash = '#/';
+  document.getElementById('inspector-card').style.display = 'none';
+});
+document.getElementById('det-hide-btn').addEventListener('click', () => {
+  if (currentConvId) hideConversation(currentConvId);
+});
+document.getElementById('restore-hidden-btn').addEventListener('click', restoreAllHidden);
+document.getElementById('quota-refresh-btn').addEventListener('click', refreshQuotaNow);
+document.getElementById('guard-btn').addEventListener('click', async () => {
+  const cur = !(latestState && latestState.guard_config && latestState.guard_config.auto_kill === false);
+  try {
+    await fetch('/api/guard/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_kill: !cur }),
+    });
+    await poll();
+  } catch (e) {}
+});
+document.getElementById('alert-hist-btn').addEventListener('click', () => {
+  if (!latestState) return;
+  const list = (latestState.unread_alerts && latestState.unread_alerts.length)
+    ? latestState.unread_alerts : (latestState.alerts || []);
+  if (list.length) openAlertModal(list[0]);
+});
+document.getElementById('alert-strip-view').addEventListener('click', () => {
+  if (!latestState) return;
+  const list = (latestState.unread_alerts && latestState.unread_alerts.length)
+    ? latestState.unread_alerts : (latestState.alerts || []);
+  if (list.length) openAlertModal(list[0]);
+});
+document.getElementById('alert-strip-clear').addEventListener('click', async () => {
+  if (latestState && latestState.alerts) {
+    latestState.alerts.forEach(a => { if (a.id) locallyDismissedIds.add(a.id); });
+  }
+  document.getElementById('alert-strip').style.display = 'none';
+  try {
+    await fetch('/api/alerts/dismiss', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ all: true }) });
+    await poll();
+  } catch (e) {}
+});
+document.getElementById('modal-ack').addEventListener('click', () => closeAlertModal(true));
+document.getElementById('modal-x').addEventListener('click', () => closeAlertModal(true));
+document.getElementById('alert-modal').addEventListener('click', (ev) => {
+  if (ev.target && ev.target.id === 'alert-modal') closeAlertModal(true);
+});
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && activeModalAlert) closeAlertModal(true);
+});
+document.getElementById('modal-goto-conv').addEventListener('click', () => {
+  const cid = activeModalAlert && activeModalAlert.conv_id;
+  closeAlertModal(true);
+  if (cid) window.location.hash = `#/conv/${cid}`;
+});
+document.querySelectorAll('.filter-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    convFilter = btn.dataset.filter;
+    document.querySelectorAll('.filter-pill').forEach(b => b.classList.toggle('active', b === btn));
+    if (latestState) renderOverview(latestState);
+  });
+});
+document.getElementById('pause-btn').addEventListener('click', (e) => {
+  paused = !paused;
+  e.target.textContent = paused ? '恢复刷新' : '暂停刷新';
+  if (paused) {
+    document.getElementById('status-dot').className = 'dot paused';
+    document.getElementById('status-text').textContent = '已暂停刷新';
+  } else poll();
+});
+document.getElementById('theme-btn').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  document.documentElement.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+});
+document.getElementById('insp-close').addEventListener('click', () => {
+  selectedRow = null;
+  document.getElementById('inspector-card').style.display = 'none';
+});
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    inspTab = btn.dataset.tab;
+    document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderInspector();
+  });
+});
+
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code: int, ctype: str, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            self._send(200, "text/html; charset=utf-8", HTML_PAGE.encode("utf-8"))
+            return
+        if parsed.path == "/api/state":
+            payload = build_state()
+            self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            return
+        if parsed.path == "/api/inspect":
+            qs = parse_qs(parsed.query)
+            log_name = (qs.get("log") or [""])[0]
+            md_name = (qs.get("md") or [""])[0]
+            parsed_log = {"exists": False, "commands": [], "tail": ""}
+            md_text = ""
+            if SAFE_NAME_RE.match(log_name):
+                parsed_log = parse_codex_log(STATE_DIR / log_name, max_tail_lines=160, is_active=False)
+            if SAFE_NAME_RE.match(md_name):
+                md_path = STATE_DIR / md_name
+                if md_path.is_file():
+                    try:
+                        md_text = md_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        md_text = ""
+            payload = {"parsed": parsed_log, "md": md_text}
+            self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            return
+        self._send(404, "text/plain; charset=utf-8", b"Not Found")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        try:
+            clen = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            clen = 0
+        raw = self.rfile.read(min(max(clen, 0), 4096)) if clen > 0 else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            body = {}
+
+        if parsed.path == "/api/conv/hide":
+            cid = str(body.get("id") or "")
+            if not SAFE_CONV_RE.match(cid):
+                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid id"}')
+                return
+            hidden = load_hidden_convs()
+            hidden.add(cid)
+            save_hidden_convs(hidden)
+            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
+            return
+
+        if parsed.path == "/api/conv/unhide":
+            cid = str(body.get("id") or "")
+            hidden = load_hidden_convs()
+            hidden.discard(cid)
+            save_hidden_convs(hidden)
+            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
+            return
+
+        if parsed.path == "/api/conv/unhide_all":
+            save_hidden_convs(set())
+            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
+            return
+
+        if parsed.path == "/api/quota/refresh":
+            q = askgpt_guard.fetch_codex_quota(timeout_sec=12.0)
+            self._send(200, "application/json; charset=utf-8", json.dumps({"ok": bool(q.get("available")), "quota": q}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/guard/config":
+            cfg = askgpt_guard.load_guard_config()
+            if "auto_kill" in body:
+                cfg["auto_kill"] = bool(body["auto_kill"])
+                askgpt_guard.save_guard_config(cfg)
+            self._send(200, "application/json; charset=utf-8", json.dumps({"ok": True, "guard_config": cfg}).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/alerts/dismiss":
+            if body.get("all"):
+                askgpt_guard.dismiss_alert(dismiss_all=True)
+            else:
+                askgpt_guard.dismiss_alert(alert_id=str(body.get("id") or ""))
+            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
+            return
+
+        if parsed.path == "/api/job/kill":
+            try:
+                pid = int(body.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            af = ACTIVE_DIR / f"{pid}.json"
+            if pid <= 1 or not af.is_file():
+                self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"active job not found"}')
+                return
+            try:
+                data = json.loads(af.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            log_p = Path(data.get("log", ""))
+            parsed_l = parse_codex_log(log_p, max_tail_lines=40, is_active=True)
+            sid = parsed_l.get("session_id", "")
+            ro = scan_codex_session(sid)
+            ev = askgpt_guard.evaluate_astra_risk(
+                data.get("cmd", "work"), log_p, target_dir=data.get("dir", ""), session_id=sid, rollout=ro
+            )
+            conv_meta = fetch_antigravity_conversations()
+            cid = data.get("conv_id") or ""
+            triggers = ev.get("triggers") or [{"level": "critical", "code": "manual_stop", "message": "监控面板手动紧急终止 Coder 任务"}]
+            sols = ev.get("solutions") or askgpt_guard.build_solutions(["heavy_test", "repeat_resume"], data.get("dir", "<项目目录>"))
+            # Persist alert & atomic guard_flag BEFORE sending signal so CLI askgpt cleanly exits 42
+            alert = askgpt_guard.append_alert({
+                "conv_id": cid,
+                "conv_title": (conv_meta.get(cid) or {}).get("title") or (cid[:8] if cid else "未归属会话"),
+                "pid": pid,
+                "codex_pid": int(data.get("codex_pid", 0)),
+                "cmd": data.get("cmd", ""),
+                "model": data.get("model", ""),
+                "effort": data.get("effort", ""),
+                "dir": data.get("dir", ""),
+                "session_id": sid,
+                "level": "critical",
+                "action": "terminated",
+                "triggers": triggers,
+                "metrics": ev.get("metrics", {}),
+                "solutions": sols,
+            })
+            gflag = data.get("guard_flag") or ""
+            if gflag:
+                try:
+                    gf = Path(gflag)
+                    tmp_f = gf.with_suffix(".json.tmp")
+                    tmp_f.write_text(json.dumps(alert, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp_f, gf)
+                except OSError:
+                    pass
+            # Only kill codex_pid if present so parent askgpt catches guard_flag and writes exit_code 42 cleanly
+            cpid = int(data.get("codex_pid", 0))
+            if cpid > 1:
+                askgpt_guard.terminate_astra_job(0, codex_pid=cpid)
+            else:
+                askgpt_guard.terminate_astra_job(pid, 0)
+            alert_resp = dict(alert)
+            alert_resp["resolution"] = {
+                "status": "pending",
+                "badge": "刚刚手动终止·待后续处理",
+                "short_note": "已手动终止本地 Coder 进程",
+                "summary": "刚刚在监控面板手动紧急终止该 Coder 进程；后续若改派 Reviewer / Relay 或开新会话，系统将自动追踪并回填最终实施方法。",
+                "cur_summary": "已手动终止本地 Coder 进程",
+                "followups": [],
+            }
+            self._send(200, "application/json; charset=utf-8", json.dumps({"ok": True, "alert": alert_resp}, ensure_ascii=False).encode("utf-8"))
+            return
+
+        self._send(404, "text/plain; charset=utf-8", b"Not Found")
+
+
+def main():
+    port = 8765
+    if len(sys.argv) >= 2:
+        try:
+            port = int(sys.argv[1])
+            if not (1024 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            print(f"无效端口号: {sys.argv[1]}（需 1024–65535）", file=sys.stderr)
+            sys.exit(2)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
+    askgpt_guard.get_quota_state(ttl_sec=180.0, allow_bg_refresh=True)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"cogpt 多会话实时监控中心已启动: http://127.0.0.1:{port}  (按 Ctrl+C 停止)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止 cogpt 实时监控中心。")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

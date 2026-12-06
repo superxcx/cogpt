@@ -1,0 +1,245 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+
+
+def _load_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+guard = _load_module("cogpt_guard_test", BIN_DIR / "askgpt_guard.py")
+ui = _load_module("cogpt_ui_test", BIN_DIR / "askgpt-ui")
+
+
+class TestCommandAnalyzer(unittest.TestCase):
+    def test_false_positive_traps(self):
+        fp_cases = [
+            ["/bin/bash -lc 'cat results/smoke/srun.log results/smoke/srun.exit' in /tmp"],
+            ["/bin/bash -lc 'scp cluster:/dir/{srun.log,srun.exit} validation/' in /tmp"],
+            ["/bin/bash -lc \"rg -n 'rank-exec|mpirun|sbatch|sacct' results/\" in /tmp"],
+            [
+                "/bin/bash -lc \"cat > jobctl.py <<'PY'",
+                "import subprocess",
+                "subprocess.run(['sbatch', '--parsable', 'run.sh'])",
+                "subprocess.run(['sacct', '-j', '12345'])",
+                "PY\" in /tmp",
+            ],
+            ["/bin/bash -lc \"python3 -c \\\"s.replace('mpirun -bootstrap', 'x')\\\"\" in /tmp"],
+            ["/bin/bash -lc \"ssh cluster 'cd /dir && cat srun.exit'\" in /tmp"],
+            ["/bin/bash -lc \"ssh cluster 'cd /dir && srun -N 1 -c 8 wmake'\" in /tmp"],
+        ]
+        for idx, case in enumerate(fp_cases):
+            res = guard.analyze_exec_command(case)
+            self.assertFalse(res["is_heavy"], f"FP heavy on case {idx}: {res}")
+            self.assertFalse(res["is_poll"], f"FP poll on case {idx}: {res}")
+
+    def test_true_positive_hpc_and_risks(self):
+        heavy_cases = [
+            ["/bin/bash -lc \"ssh cluster 'cd /dir && sbatch --parsable run.sh'\" in /tmp"],
+            ["/bin/bash -lc \"ssh cluster 'cd /dir && srun -N 1 -n 32 bash smoke.sh'\" in /tmp"],
+            ["/bin/bash -lc \"mpirun -np 8 ./solver\" in /tmp"],
+            [
+                "/bin/bash -lc \"ssh cluster \\\"cd '/dir' && srun -J test -N 1 bash run.sh\\\" >\\\"/tmp/srun.log\\\" 2>&1\" in /tmp"
+            ],
+        ]
+        for idx, case in enumerate(heavy_cases):
+            res = guard.analyze_exec_command(case)
+            self.assertTrue(res["is_heavy"], f"Missed TP heavy on case {idx}: {res}")
+
+        poll_cases = [
+            ["/bin/bash -lc \"ssh cluster 'squeue -u me'\" in /tmp"],
+            ["/bin/bash -lc \"ssh cluster 'sacct -nXP -j 123456 -o JobID,State'\" in /tmp"],
+        ]
+        for idx, case in enumerate(poll_cases):
+            res = guard.analyze_exec_command(case)
+            self.assertTrue(res["is_poll"], f"Missed TP poll on case {idx}: {res}")
+
+        risk_git = guard.analyze_exec_command(["/bin/bash -lc 'git commit -m test' in /tmp"])
+        self.assertTrue(risk_git["invokes_forbidden_git"])
+        risk_rm = guard.analyze_exec_command(["/bin/bash -lc 'rm -rf ./baseline' in /tmp"])
+        self.assertTrue(risk_rm["invokes_rm_rf"])
+        self.assertTrue(risk_rm["touches_baseline"])
+
+
+class TestGuardThresholdsAndAudit(unittest.TestCase):
+    def test_launch_and_runtime_thresholds(self):
+        # Launch gate: <60 turns & <120K & <2 resumes -> ok
+        ev_ok = guard.evaluate_astra_risk(
+            "resume", None, rollout={"found": True, "turns": 28, "max_ctx": 80_000}, prior_resumes=0, is_launch_check=True
+        )
+        self.assertEqual(ev_ok["level"], "ok")
+
+        # Launch gate: 60 turns / 120K -> critical
+        ev_blk = guard.evaluate_astra_risk(
+            "resume", None, rollout={"found": True, "turns": 60, "max_ctx": 120_000}, prior_resumes=1, is_launch_check=True
+        )
+        self.assertEqual(ev_blk["level"], "critical")
+
+        # Runtime: 75 turns / 145K -> warning only (does not kill)
+        ev_warn = guard.evaluate_astra_risk(
+            "resume", None, rollout={"found": True, "turns": 75, "max_ctx": 145_082}, prior_resumes=0
+        )
+        self.assertEqual(ev_warn["level"], "warn")
+
+        # Runtime: 130 turns or 210K -> critical backstop
+        ev_crit = guard.evaluate_astra_risk(
+            "work", None, rollout={"found": True, "turns": 130, "max_ctx": 180_000}, prior_resumes=0
+        )
+        self.assertEqual(ev_crit["level"], "critical")
+
+        # Relay & Reviewer commands are exempt
+        ev_exempt = guard.evaluate_astra_risk(
+            "relay", None, rollout={"found": True, "turns": 200, "max_ctx": 250_000}
+        )
+        self.assertEqual(ev_exempt["level"], "ok")
+
+    def test_audit_log_file_clean_and_attention(self):
+        with tempfile.TemporaryDirectory() as td:
+            clean_log = Path(td) / "clean.log"
+            clean_log.write_text(
+                "session id: 11111111-2222-3333-4444-555555555555\n"
+                "exec\n"
+                "/bin/bash -lc \"ssh cluster01 'cd /work && sbatch --parsable run.sh'\" in /tmp\n"
+                "succeeded in 200ms:\n"
+                "Submitted batch job 987654\n"
+                "tokens used\n"
+                "12,345\n",
+                encoding="utf-8",
+            )
+            res = guard.audit_log_file(clean_log)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "clean")
+            self.assertEqual(res["ssh_hosts"], ["cluster01"])
+            self.assertEqual(res["sbatch_count"], 1)
+            self.assertEqual(res["job_ids"], ["987654"])
+            self.assertEqual(res["tokens_used"], 12345)
+
+            bad_log = Path(td) / "bad.log"
+            bad_log.write_text(
+                "session id: 11111111-2222-3333-4444-555555555556\n"
+                "exec\n"
+                "/bin/bash -lc 'git push origin main' in /tmp\n"
+                "exited 1 in 50ms:\n"
+                "denied\n",
+                encoding="utf-8",
+            )
+            res_bad = guard.audit_log_file(bad_log)
+            self.assertEqual(res_bad["status"], "attention")
+            self.assertEqual(res_bad["nonzero_total"], 1)
+            self.assertTrue(any(f["code"] == "forbidden_git" for f in res_bad["risk_flags"]))
+
+
+class TestCliGuardsAndUi(unittest.TestCase):
+    def test_cli_hard_blocks_and_help(self):
+        askgpt = str(BIN_DIR / "askgpt")
+        r_help = subprocess.run(["bash", askgpt, "--help"], capture_output=True, text=True)
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("--doctor", r_help.stdout)
+        self.assertIn("--audit-log", r_help.stdout)
+
+        r_blk1 = subprocess.run(["bash", askgpt, "--coder", "--review", "/tmp"], capture_output=True, text=True)
+        self.assertEqual(r_blk1.returncode, 2)
+
+        r_blk2 = subprocess.run(["bash", askgpt, "--ssh", "--review", "/tmp"], capture_output=True, text=True)
+        self.assertEqual(r_blk2.returncode, 2)
+
+        r_blk3 = subprocess.run(["bash", askgpt, "--ssh", "--explore", "/tmp", "q"], capture_output=True, text=True)
+        self.assertEqual(r_blk3.returncode, 2)
+
+    def test_ui_resolution_tracking(self):
+        al = {
+            "id": "al-1",
+            "ts": 1000,
+            "cmd": "resume",
+            "level": "critical",
+            "action": "blocked",
+            "session_id": "old-sid-1234",
+        }
+        hist = [
+            {
+                "timestamp": "2026-12-06T00:02:00+00:00",
+                "start_ts": 1050,
+                "end_ts": 1120,
+                "cmd": "work",
+                "model": "default",
+                "effort": "medium",
+                "ssh": 1,
+                "duration_sec": 70,
+                "exit_code": 0,
+                "session_id": "new-sid-9999",
+                "log_name": "new.log",
+                "md_name": "new.md",
+            }
+        ]
+        res = ui.resolve_alert_outcome(al, hist, [])
+        self.assertEqual(res["status"], "applied")
+        self.assertIn("新", res["badge"])
+        self.assertEqual(len(res["followups"]), 1)
+
+    def test_installer_model_presets_and_preserve(self):
+        with tempfile.TemporaryDirectory() as td:
+            sb = Path(td)
+            cfg_p = sb / "config.json"
+            # 1. Recommended preset writes 3-model split
+            r1 = subprocess.run(
+                [
+                    "bash", str(REPO_ROOT / "install.sh"),
+                    "--bin-dir", str(sb / "bin"),
+                    "--skill-dir", str(sb / "skill"),
+                    "--config-file", str(cfg_p),
+                    "--preset", "recommended",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            c1 = json.loads(cfg_p.read_text(encoding="utf-8"))
+            self.assertEqual(c1["models"]["coder"], "gpt-6.2-astra")
+            self.assertEqual(c1["models"]["reviewer"], "gpt-6.2-sol")
+            self.assertEqual(c1["models"]["relay"], "gpt-6-luna")
+
+            # 2. codex-default preset writes empty model strings
+            r2 = subprocess.run(
+                [
+                    "bash", str(REPO_ROOT / "install.sh"),
+                    "--bin-dir", str(sb / "bin"),
+                    "--skill-dir", str(sb / "skill"),
+                    "--config-file", str(cfg_p),
+                    "--preset", "codex-default",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            c2 = json.loads(cfg_p.read_text(encoding="utf-8"))
+            self.assertEqual(c2["models"], {"coder": "", "reviewer": "", "relay": ""})
+
+    def test_repo_sanitization_no_private_leaks(self):
+        forbidden = re.compile(
+            r"/home/superxcx|13637|xiao_chen_xiang|\bbjm8\b|flowstar|hyStrath|dsmcfoam|v22\.22\.1|Gemini 4 Neon|Hydrogen|flash_lite",
+            re.IGNORECASE,
+        )
+        for p in REPO_ROOT.rglob("*"):
+            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                continue
+            if p.resolve() == Path(__file__).resolve():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            m = forbidden.search(txt)
+            if m is not None:
+                self.fail(f"Private/hardcoded leak '{m.group(0)}' found in {p.relative_to(REPO_ROOT)}")
+
+
+if __name__ == "__main__":
+    unittest.main()
