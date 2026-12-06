@@ -71,7 +71,7 @@ DEFAULT_USER_CONFIG = {
         "test": "low",
         "review": "medium",
         "recheck": "medium",
-        "relay": "max",
+        "relay": "high",
         "check": "low",
     },
     "ephemeral_default": "auto",
@@ -502,9 +502,9 @@ def build_solutions(trigger_codes: list, target_dir: str = "<项目目录>") -> 
             "cmd": f'askgpt --ssh --test "{target_dir}" "按 plan 用单入口 submit/status/collect 脚本完成超算提交、校验与归档"',
         })
         sols.append({
-            "title": "长作业等待或排队超时，改派长等待接力（--relay）并按 JobID 对账",
-            "detail": "长作业 submit 拿到 JobID 并写入 manifest.json 后立刻返回 handoff，由 askgpt --ssh --relay 沿用同一 JobID 接手 status 等待与 collect 归档（不改脚本、参考基准和容差）。注意：终止本地进程不会取消已提交的远端 Slurm 作业，请先按 manifest.json 中的 run-id / JobID 对账远端状态，切勿盲目重提！",
-            "cmd": f'askgpt --ssh --relay "{target_dir}" "按现有 manifest.json 与同一 JobID 接手 status 等待与 collect 归档"',
+            "title": "长作业优先用已验证的单入口 wait-and-collect 后台归档，异常/缺字段再派 --relay (high)",
+            "detail": "长作业 submit 拿到 JobID 并写入 manifest.json 后立即返回 handoff：若项目已具备幂等 wait-and-collect 后台脚本，正常路径可零模型等待归档；尚无该脚本或遇异常退出、SSH 断连未知、摘要缺字段时，唤起 askgpt --ssh --relay（默认 high，要求仅核对状态和回传归档）。注意：终止本地进程不会取消已提交的远端 Slurm 作业，请先按 manifest.json 中的 run-id / JobID 对账远端状态，切勿盲目重提！",
+            "cmd": f'askgpt --ssh --relay "{target_dir}" "按现有 manifest.json 与同一 JobID 仅核对状态并完成 collect 归档"',
         })
     if "big_read" in trigger_codes or "ctx_overflow" in trigger_codes:
         sols.append({

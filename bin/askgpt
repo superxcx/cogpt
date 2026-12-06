@@ -16,7 +16,7 @@
 #   askgpt --explore <目录> "问题" [落盘路径]      陌生大仓库只读摸底 (Reviewer, 默认 medium, read-only, 禁 --ssh, 临时会话)
 #   askgpt --coder --explore <目录> "问题" [路径]  复杂架构方案草稿/深度根因只读排查 (Coder, 默认 medium, read-only + 输出守卫)
 #   askgpt --test <目录> "测试要求"                独立正确性/反例/超算验收测试 (Reviewer, 默认 low; 新建比较器含负样本升 medium)
-#   askgpt --relay <目录> "交接任务"               超算长等待/排队超时接力与归档 (Relay, 默认 max, 临时会话; 兼容别名 --luna)
+#   askgpt --relay <目录> "交接任务"               超算异常/回传失败/缺字段接力与归档 (Relay, 默认 high, 临时会话; 兼容别名 --luna)
 #   askgpt --review <目录> ["验收标准"]            首轮严格只读终审 (Reviewer, 默认 medium, 须是 git 仓库, 禁 --ssh/--coder)
 #   askgpt --recheck <目录> "上轮挡上线清单"       二轮严格只读复审 (Reviewer, 默认 medium, 须是 git 仓库, 禁 --ssh/--coder)
 #   askgpt --image <目录> "画面要求"               出图存入 <目录>/images (Reviewer, 临时会话)
@@ -60,7 +60,7 @@ CFG_EFF_EXPLORE_CODER="medium"
 CFG_EFF_TEST="low"
 CFG_EFF_REVIEW="medium"
 CFG_EFF_RECHECK="medium"
-CFG_EFF_RELAY="max"
+CFG_EFF_RELAY="high"
 CFG_EFF_CHECK="low"
 CFG_EPHEMERAL="auto"
 
@@ -85,7 +85,7 @@ pairs = {
     "CFG_EFF_TEST": e.get("test", "low"),
     "CFG_EFF_REVIEW": e.get("review", "medium"),
     "CFG_EFF_RECHECK": e.get("recheck", "medium"),
-    "CFG_EFF_RELAY": e.get("relay", "max"),
+    "CFG_EFF_RELAY": e.get("relay", "high"),
     "CFG_EFF_CHECK": e.get("check", "low"),
     "CFG_EPHEMERAL": c.get("ephemeral_default", "auto"),
 }
@@ -149,7 +149,7 @@ RULES='规则：只做任务写明的，只改允许范围内的文件，不顺�
 
 SSH_WRITE_GUARD='SSH 权限已开放（须接受事后 0-Token 确定性审计，严格省轮次与可恢复交接纪律）：
 1. 仅允许访问任务明文指定的超算主机与远端工作目录，禁止改动或删除基准参考目录及无关目录。
-2. 统一采用单入口脚本支持 submit / status / collect（默认交接策略）：已知长作业或耗时不明的作业在 submit 拿到 sbatch --parsable 回执并写盘后立即返回 handoff；明确短作业从提交成功起最多等 300 秒、排队满 180 秒仍 PENDING 即提前返回 handoff（以先到为准），返回 handoff、run-id、JobID 和最后状态供接手者沿用同一 JobID，严禁模型多轮手工发送 ssh sacct/squeue 轮询。
+2. 统一采用单入口脚本支持 submit / status / collect（推荐同时提供幂等的 wait-and-collect 子命令）：已知长作业或耗时不明的作业在 submit 拿到 sbatch --parsable 回执并写盘后立即返回 handoff；明确短作业从提交成功起最多等 300 秒、排队满 180 秒仍 PENDING 即提前返回 handoff（以先到为准）。收到 handoff 后，若项目已有可执行的 wait-and-collect（或经验证的 status+collect 后台等待命令），正常路径优先由单条后台脚本等完归档（仅在作业异常、回传失败或摘要缺字段时唤起 askgpt --ssh --relay）；严禁模型多轮手工发送 ssh sacct/squeue 轮询。
 3. 提交前必须先把意图写入 manifest.json（cluster、run_id、remote_dir、script_id、contract_path），拿到 JobID 后立刻回写；若 SSH 断在返回 JobID 之前，须按集群+账号+run-id 查 squeue/sacct，查不到且不能确认提交失败时标「提交状态未知」并暂停自动重提！
 4. 输出预算：严禁整文件 cat 远端大日志（只拉摘要或吐命中数+少量样本+文件路径）；禁止擅自提交未约定的大额计费队列或执行破坏性删除。
 5. 汇报中列出关键 SSH/编译/作业（含 JobID）与算例测试退出码即可，保持简洁。'
@@ -160,12 +160,13 @@ TEST_ASK='你是独立测试工程师，只写并运行简洁高效的测试，�
 不装依赖、不提交、不推送。
 最后用中文简明交回：测试文件、执行的命令与退出码，以及四分类结果（通过 / 失败 / 跳过 / 无法验证）。'
 
-RELAY_ASK='你是超算长等待/排队超时接力执行者（--relay），按现有 manifest.json 与同一 JobID 接手远端作业等待（status）与证据回传归档（collect）。
-硬边界：
-1. 严禁修改业务源码、测试脚本、参考基准或验收容差；严禁擅自重复提交 sbatch（若提交状态未知，先查 squeue/sacct 核对再汇报）。
-2. 等待期间使用单条阻塞脚本（脚本内部间隔 30–60 秒轮询），严禁模型高频手工多次发起 ssh sacct/squeue 轮询。
-3. 严控输出预算（单条 ≤32–64 KiB），作业完成后将关键日志、summary.csv 与更新后的 manifest.json 归档回本地 worklog/log/。
-4. 若远端作业异常退出或回传失败，保留原始日志并只摘最后 60 行报错与路径交回总指挥。
+RELAY_ASK='你是超算异常/回传补救与归档接力执行者（--relay，默认 high），按现有 manifest.json 与同一 JobID 接手远端作业状态核对（status）与证据回传归档（collect）。
+职责约束（注：因开放 SSH，本约束为工作流纪律，须严格自律遵守）：
+1. 仅负责状态核对与证据回传归档，不得修改业务源码、测试脚本、参考基准或验收容差；不得擅自重复提交 sbatch（若提交状态未知，先查 squeue/sacct 核对再汇报）。
+2. 不得读取业务源码、不得编写额外分析/性能归因脚本或替 Reviewer/Coder 做根因研究；collect 归档与摘要落盘完成后立刻结束交付。
+3. 等待期间使用单条阻塞脚本（脚本内部间隔 30–60 秒轮询），严禁模型高频手工多次发起 ssh sacct/squeue 轮询。
+4. 严控输出预算（单条 ≤32–64 KiB），作业完成后将关键日志、summary.csv 与更新后的 manifest.json 归档回本地 worklog/log/。
+5. 若远端作业异常退出或回传失败，保留原始日志并只摘最后 60 行报错与路径交回总指挥。
 最后用中文简明交回：run-id、JobID、最终状态、归档路径与退出码。'
 
 REVIEW_ASK='你是独立终审（干净会话，严格只读）。先用 git status、git diff --stat（若任务注明了基线提交，同时对比 git diff --stat <基线>..HEAD）并显式检查未跟踪新文件与 worklog/log 归档证据（如 manifest.json、summary.csv），
@@ -176,8 +177,11 @@ REVIEW_ASK='你是独立终审（干净会话，严格只读）。先用 git sta
 其他都是【建议】，不挡上线。
 中文输出：先写结论（通过 / 不通过），再列两级问题，并明确标出通过 / 失败 / 跳过 / 无法验证项。'
 
-RECHECK_ASK='你是第 2 轮聚焦复审（干净会话，严格只读）。先用 git status、git diff --stat（若任务注明了基线提交，同时对比 git diff --stat <基线>..HEAD）并检查未跟踪新文件与 worklog/log 归档证据（严守输出预算，禁 cat 大日志；缺触发证据/参考基准/比较方法须标无法验证），
-重点逐条核实上一轮【挡上线】问题是否已修透，并检查本次修复是否引入新的回归问题。
+RECHECK_ASK='你是第 2 轮聚焦复审（干净会话，严格只读）。
+聚焦范围（覆盖未提交工作树，避免重复通读整包）：
+1. 须同时检查当前工作树的未暂存改动（git diff）、已暂存改动（git diff --cached）与本轮新增未跟踪文件（git status）；因为流程默认不自动提交，HEAD 未动时严禁只看 <基线>..HEAD！
+2. 若任务提供了首审时的补丁快照，对比首审补丁与当前补丁确认增量修复；若未保存首审补丁，直接对照上轮【挡上线】清单逐条检查当前工作树与新增 worklog/log 归档证据，并在汇报中如实说明“增量范围无法精确还原”。
+3. 严守输出预算（禁 cat 大日志；缺触发证据/参考基准/比较方法须标无法验证）；仅当本次修复触及核心数值算法、并行通信路径或验收口径变化时，才扩大审查受影响的回归面，不重复翻查无关历史文件。
 不得对明文【本期排除项】发散新偏好，但若新发现真实的数据丢失、算错钱、越权、数值守恒破坏或发布事故仍须阻断。
 中文输出：先写结论（通过 / 不通过），逐条给出上轮问题复核状态，再列新发现的【挡上线】回归（如有）及无法验证项。'
 

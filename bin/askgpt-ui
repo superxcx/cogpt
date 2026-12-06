@@ -1759,7 +1759,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div id="st-ssh" class="stage">
         <div class="stage-head"><span class="stage-name">3. SSH 超算 / Relay 接力</span><span class="stage-state" id="st-ssh-s">未激活</span></div>
-        <div class="stage-sub">--ssh 远端执行 · 长等待交 --relay (max)</div>
+        <div class="stage-sub">--ssh 远端执行 · 正常走脚本 / 异常交 --relay (high)</div>
       </div>
       <div id="st-sol" class="stage">
         <div class="stage-head"><span class="stage-name">4. Reviewer 审测</span><span class="stage-state" id="st-sol-s">空闲</span></div>
@@ -2171,7 +2171,7 @@ function renderDetail(data, cid) {
   if (c.is_running) sNeon.classList.add('active');
   document.getElementById('st-astra-s').textContent = hasAstra ? '运行中' : '空闲';
   if (hasAstra) sAstra.classList.add('active');
-  document.getElementById('st-ssh-s').textContent = hasLuna ? 'Relay (max) 接力中' : (hasSsh ? '远端执行中' : '未激活');
+  document.getElementById('st-ssh-s').textContent = hasLuna ? 'Relay (high) 接力中' : (hasSsh ? '远端执行中' : '未激活');
   if (hasSsh) sSsh.classList.add('active-ssh');
   document.getElementById('st-sol-s').textContent = hasSol ? '运行中' : '空闲';
   if (hasSol) sSol.classList.add('active-sol');

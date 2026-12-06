@@ -46,7 +46,7 @@ worklog/   （若仓库已有 doc/worklog/ 或 AGENTS.md 指定路径则沿用�
 2. **管道归 Coder、裁判归 Reviewer、长等待归 Relay**：
    - **Coder**（写码/排障 `high`，追改与 `--coder --explore` 默认 `medium`）：写核心求解器补丁 + 单入口 `submit/status/collect` 管道脚本 + 极短编译冒烟；严禁在超算跑多轮完整算例或在线轮询 Slurm。
    - **Reviewer**（`--test` 默认 `low`，新建比较器或复杂判定升 `medium`）：掌握基准选择、比较逻辑、容差、反例与最终判定；执行 `submit/status/collect` 并在超算作业满足交接阈值（已知长作业拿到 JobID 即返，明确短作业满 300s 总等待或 180s `PENDING` 即返）时输出 `handoff`。
-   - **Relay**（`askgpt --ssh --relay`，默认 `max`）：沿用同一 `manifest.json` 与 `JobID` 接手阻塞等待与证据归档，严禁改动业务源码、测试脚本、参考基准或容差。
+   - **Relay**（`askgpt --ssh --relay`，默认 `high`）：若项目已有经验证的幂等 `wait-and-collect` 脚本（可用已完成 `JobID` 先测回传与防覆盖），正常长作业优先由单条后台脚本 0-Token 等完归档（严禁 Coordinator 主动轮询）；尚无该子命令或遇作业异常、断连未知、摘要缺字段时唤起 Relay 沿用同一 `manifest.json` 与 `JobID` 补救归档，**要求仅核对状态和回传归档**（工作流纪律约束：不改源码/测试脚本/基准/容差，不读业务源码加戏）。
    - **提交防重提红线**：`sbatch --parsable` 前先写 `manifest.json` 意图，拿到 JobID 立刻回写；若 SSH 断在返回 JobID 前，先按集群+账号+`run-id` 查 `squeue`/`sacct`，查不到且无法确认提交失败时标 `提交状态未知`（`submit_unknown`）并暂停自动重提。
    - **Coordinator 审核**：派前写死允许访问的超算主机与远端目录，禁止亲自多轮 SSH；派后先执行 0-Token `askgpt --audit-log <日志文件>` 核查真实命令，异常或证据缺失再查原文。
 3. **计时口径与红线**：

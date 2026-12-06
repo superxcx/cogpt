@@ -12,7 +12,7 @@
     "test": "low",
     "review": "medium",
     "recheck": "medium",
-    "relay": "max",
+    "relay": "high",
     "check": "low"
   },
   "ephemeral_default": "auto",
