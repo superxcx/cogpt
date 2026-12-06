@@ -23,7 +23,10 @@ CONV_MAP_TSV = STATE_DIR / "conv_map.tsv"
 TITLES_CACHE_FILE = STATE_DIR / "conv_titles.json"
 HIDDEN_CONVS_FILE = STATE_DIR / "hidden_convs.json"
 DECISIONS_LEDGER = STATE_DIR / "decisions.jsonl"
-DECISION_CARDS_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "cogpt-decision" / "cards"
+DECISION_PLUGIN_DATA = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "cogpt-decision"
+DECISION_CARDS_DIR = DECISION_PLUGIN_DATA / "cards"
+DECISION_LOCKS_DIR = DECISION_PLUGIN_DATA / "locks"
+SAFE_CARD_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{3,80}$")
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
@@ -1074,7 +1077,7 @@ def load_decisions(conv_meta: dict, limit: int = 120) -> list:
 
 
 def load_pending_decision_cards(conv_meta: dict) -> list:
-    """Scan active (pending countdown) decision cards for live dashboard visibility."""
+    """Scan active (pending countdown or manual_only) decision cards for live dashboard interaction."""
     if not DECISION_CARDS_DIR.is_dir():
         return []
     now = int(time.time())
@@ -1088,22 +1091,205 @@ def load_pending_decision_cards(conv_meta: dict) -> list:
             c = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        if not isinstance(c, dict) or c.get("status") != "pending":
+        if not isinstance(c, dict) or c.get("status") not in ("pending", "manual_only"):
             continue
         exp = int(c.get("expires_at") or 0)
-        rem = max(0, exp - now) if exp else 0
+        rem = max(0, exp - now) if (c.get("status") == "pending" and exp) else 0
         cid = c.get("conversation_id") or ""
         out.append({
             "card_id": c.get("card_id", p.stem),
             "conv_id": cid,
             "conv_title": (conv_meta.get(cid) or {}).get("title") or (cid[:8] if cid else "未归属会话"),
             "title": c.get("title") or "待确认决策卡",
+            "summary": c.get("summary") or "",
+            "questions": c.get("questions") or [],
+            "status": c.get("status"),
             "timeout_sec": int(c.get("timeout_sec") or 0),
+            "allow_timeout_settle": bool(c.get("allow_timeout_settle")),
+            "allow_unattended": bool(c.get("allow_unattended")),
+            "expires_at": exp,
             "remaining_sec": rem,
+            "decision_version": int(c.get("decision_version") or 0),
             "created_at": int(c.get("created_at") or 0),
         })
     out.sort(key=lambda x: x["created_at"], reverse=True)
     return out
+
+
+def _with_decision_card_lock(card_id: str, fn, max_wait: float = 3.0):
+    DECISION_CARDS_DIR.mkdir(parents=True, exist_ok=True)
+    DECISION_LOCKS_DIR.mkdir(parents=True, exist_ok=True)
+    lp = DECISION_LOCKS_DIR / f"{card_id}.lock"
+    deadline = time.time() + max_wait
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()} {int(time.time()*1000)}\n".encode("utf-8"))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lp.stat().st_mtime > 15.0:
+                    lp.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.time() >= deadline:
+                raise TimeoutError(f"lock timeout for {card_id}")
+            time.sleep(0.015)
+    try:
+        return fn()
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _append_decision_ledger(entry: dict):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": int(time.time()),
+            "iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            **entry,
+        }
+        with DECISIONS_LEDGER.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def clear_decisions_ledger(conv_id: str = "") -> int:
+    """Clear all or per-conversation records from ~/.askgpt/decisions.jsonl."""
+    if not DECISIONS_LEDGER.is_file():
+        return 0
+    try:
+        lines = DECISIONS_LEDGER.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    if not conv_id:
+        removed = sum(1 for l in lines if l.strip())
+        kept = []
+    else:
+        kept = []
+        removed = 0
+        for l in lines:
+            s = l.strip()
+            if not s:
+                continue
+            try:
+                d = json.loads(s)
+                if (d.get("conv_id") or "") == conv_id:
+                    removed += 1
+                    continue
+            except Exception:
+                pass
+            kept.append(s)
+    tmp = DECISIONS_LEDGER.with_suffix(".jsonl.tmp")
+    tmp.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+    os.replace(tmp, DECISIONS_LEDGER)
+    return removed
+
+
+def submit_decision_card(card_id: str, selected: dict, note: str = "", enable_unattended: bool = False) -> dict:
+    if not SAFE_CARD_ID_RE.match(card_id or ""):
+        return {"ok": False, "error": "invalid card_id"}
+    cp = DECISION_CARDS_DIR / f"{card_id}.json"
+
+    def _op():
+        if not cp.is_file():
+            return {"ok": False, "error": "card not found"}
+        card = json.loads(cp.read_text(encoding="utf-8"))
+        if card.get("status") in ("answered", "timed_out", "superseded"):
+            return {"ok": True, "accepted": False, "reason": f"already_{card.get('status')}", "card": card}
+        qs = card.get("questions") or []
+        qmap = {q["id"]: q for q in qs}
+        if not isinstance(selected, dict):
+            return {"ok": False, "error": "invalid selected payload"}
+        for k in selected:
+            if k not in qmap:
+                return {"ok": False, "error": f"unknown question {k}"}
+        cleaned = {}
+        for q in qs:
+            raw = selected.get(q["id"])
+            if not isinstance(raw, list) or not raw:
+                return {"ok": False, "error": f"question {q['id']} requires selection"}
+            dedup = []
+            for item in raw:
+                if not isinstance(item, str) or item not in q.get("options", []):
+                    return {"ok": False, "error": f"invalid option for {q['id']}"}
+                if item not in dedup:
+                    dedup.append(item)
+            if not q.get("multi_select") and len(dedup) != 1:
+                return {"ok": False, "error": f"single-select {q['id']} requires 1 option"}
+            cleaned[q["id"]] = dedup
+        granted_unattended = bool(card.get("allow_unattended") and enable_unattended)
+        now = int(time.time())
+        card["status"] = "answered"
+        card["answered_at"] = now
+        card["decision_version"] = int(card.get("decision_version") or 0) + 1
+        card["answers"] = {
+            "selected": cleaned,
+            "note": str(note or "")[:1000],
+            "enable_unattended": granted_unattended,
+            "source": "dashboard_recommend_unattended" if granted_unattended else "dashboard_submit",
+        }
+        tmp = cp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, cp)
+        if granted_unattended:
+            _append_decision_ledger({
+                "event": "card_settled",
+                "card_id": card["card_id"],
+                "decision_version": card["decision_version"],
+                "conv_id": card.get("conversation_id") or "",
+                "project_dir": card.get("project_dir") or "",
+                "title": card.get("title") or "",
+                "summary": card.get("summary") or "",
+                "status": "answered",
+                "mode": "manual_enable_unattended",
+                "enable_unattended": True,
+                "items": [{"question": q["question"], "chosen": cleaned.get(q["id"], [])} for q in qs],
+                "note": card["answers"]["note"],
+            })
+        return {"ok": True, "accepted": True, "decision_version": card["decision_version"], "card": card}
+
+    try:
+        return _with_decision_card_lock(card_id, _op)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def cancel_decision_card_timeout(card_id: str) -> dict:
+    if not SAFE_CARD_ID_RE.match(card_id or ""):
+        return {"ok": False, "error": "invalid card_id"}
+    cp = DECISION_CARDS_DIR / f"{card_id}.json"
+
+    def _op():
+        if not cp.is_file():
+            return {"ok": False, "error": "card not found"}
+        card = json.loads(cp.read_text(encoding="utf-8"))
+        if card.get("status") == "pending":
+            card["status"] = "manual_only"
+            card["allow_timeout_settle"] = False
+            card["timeout_sec"] = 0
+            card["expires_at"] = 0
+            tmp = cp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, cp)
+            return {"ok": True, "accepted": True, "card": card}
+        return {"ok": True, "accepted": False, "card": card}
+
+    try:
+        return _with_decision_card_lock(card_id, _op)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def build_state() -> dict:
@@ -1663,6 +1849,64 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .empty { color: var(--muted); font-size: 13px; padding: 10px 0; text-align: center; }
 
   .table-wrap { overflow-x: auto; }
+  .table-scroll {
+    overflow: auto;
+    max-height: 235px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .table-scroll thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--soft);
+    box-shadow: inset 0 -1px 0 var(--border);
+  }
+  .time-cell {
+    width: 78px;
+    min-width: 74px;
+    white-space: nowrap;
+    line-height: 1.25;
+  }
+  .time-date { font-size: 11px; color: var(--muted); }
+  .time-hms { font-family: var(--font-mono); font-size: 12px; font-weight: 500; }
+  .conv-card.has-decision {
+    border-color: color-mix(in srgb, var(--warn) 60%, var(--border));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 18%, transparent);
+  }
+  .decision-pop-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px;
+    background: color-mix(in srgb, var(--warn) 14%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--border));
+    color: var(--text);
+  }
+  .decision-pop-title { font-weight: 600; }
+  .dc-panel {
+    border: 1.5px solid color-mix(in srgb, var(--primary) 45%, var(--border));
+    background: color-mix(in srgb, var(--primary) 4%, var(--card));
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+  }
+  .dc-q { margin-top: 8px; }
+  .dc-q-title { font-weight: 600; font-size: 13px; margin-bottom: 5px; }
+  .dc-opt {
+    display: flex; align-items: center; gap: 8px; padding: 6px 9px; margin-bottom: 4px;
+    border-radius: 7px; border: 1px solid var(--border); background: var(--card); cursor: pointer; font-size: 12.5px;
+  }
+  .dc-opt.checked { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, var(--card)); }
+  .dc-note {
+    width: 100%; margin-top: 8px; padding: 7px 10px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--card); color: var(--text); font: inherit; font-size: 12.5px;
+  }
+  .dc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .dc-toast {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 12.5px;
+    background: color-mix(in srgb, var(--ok) 12%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border));
+  }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; background: var(--soft); }
@@ -1814,20 +2058,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="conv-grid" class="conv-grid"></div>
 
-    <section id="decisions-card" class="card" style="display:none;">
-      <div class="card-title">
-        <span>📋 托管与超时决策台账（仅记录超时自动结算 / 开启托管 / 托管自动采纳与跳过项，手动普通提交不入账）</span>
-        <span id="decisions-count" class="badge">0 条</span>
-      </div>
-      <div id="decisions-pending" style="display:none; margin-bottom:10px;"></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>时间</th><th>所属会话</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
-          <tbody id="decisions-body"></tbody>
-        </table>
-      </div>
-    </section>
-
     <section id="unassigned-card" class="card" style="display:none;">
       <div class="card-title">
         <span>未归属会话的独立 CLI 调用（如手工 --check）</span>
@@ -1887,6 +2117,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div id="det-steps" class="steps-list"></div>
     </section>
 
+    <section id="det-pending-decision-card" class="card" style="display:none;">
+      <div class="card-title">
+        <span>🔔 待拍板决策卡（在此提交立即锁定落盘，防止超时覆盖）</span>
+        <span id="det-pending-decision-count" class="badge b-ssh">0 个待决</span>
+      </div>
+      <div id="det-decision-toast" style="display:none;"></div>
+      <div id="det-pending-decision-body"></div>
+    </section>
+
     <section class="card">
       <div class="card-title">
         <span>本会话正在运行的任务（Coder / Reviewer / Relay，最新命令置顶）</span>
@@ -1897,10 +2136,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="card">
       <div class="card-title">
-        <span>本会话历史 askgpt 调用（点击任意一行看命令流与汇报）</span>
+        <span>本会话历史 askgpt 调用（滚轮查看，点击任意一行看命令流与汇报）</span>
         <span id="det-hist-count" class="badge">0 条</span>
       </div>
-      <div class="table-wrap">
+      <div class="table-scroll">
         <table>
           <thead><tr><th>时间</th><th>命令</th><th>模型</th><th>档位</th><th>SSH</th><th>耗时</th><th>Tokens</th><th>状态</th><th>目标目录</th></tr></thead>
           <tbody id="det-hist-body"></tbody>
@@ -1910,10 +2149,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section class="card">
       <div class="card-title">
-        <span>本会话 Coder 预警与熔断历史（永久保存，点击查看完整解决办法）</span>
+        <span>本会话 Coder 预警与熔断历史（滚轮查看，点击查看完整解决办法）</span>
         <span id="det-alerts-count" class="badge">0 条</span>
       </div>
-      <div class="table-wrap">
+      <div class="table-scroll">
         <table>
           <thead><tr><th>时间</th><th>级别</th><th>命令</th><th>触发原因摘要</th><th>最终实施的解决方法</th><th>操作</th></tr></thead>
           <tbody id="det-alerts-body"></tbody>
@@ -1921,15 +2160,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <section id="det-decisions-card" class="card" style="display:none;">
+    <section id="det-decisions-card" class="card">
       <div class="card-title">
-        <span>📋 本会话托管与超时决策台账</span>
-        <span id="det-decisions-count" class="badge">0 条</span>
+        <span>📋 本会话托管与超时决策台账（仅记录超时结算 / 开启托管 / 托管自动项）</span>
+        <div class="controls">
+          <span id="det-decisions-count" class="badge">0 条</span>
+          <button id="det-decisions-clear" class="btn" title="清空本会话的托管与超时决策台账">清空台账</button>
+        </div>
       </div>
-      <div id="det-decisions-pending" style="display:none; margin-bottom:10px;"></div>
-      <div class="table-wrap">
+      <div class="table-scroll">
         <table>
-          <thead><tr><th>时间</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
+          <thead><tr><th class="time-cell">时间</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
           <tbody id="det-decisions-body"></tbody>
         </table>
       </div>
@@ -2137,40 +2378,227 @@ function renderHistoryRows(tbody, rows) {
   });
 }
 
-function renderDecisionSection(cardEl, countEl, pendingEl, tbodyEl, rows, pendingList, includeConv) {
-  const hasAny = (rows && rows.length) || (pendingList && pendingList.length);
-  cardEl.style.display = hasAny ? 'block' : 'none';
-  if (!hasAny) return;
-  const pCnt = (pendingList || []).length;
-  countEl.textContent = pCnt ? `${pCnt} 个倒计时中 · ${(rows || []).length} 条记录` : `${(rows || []).length} 条`;
+const decisionDrafts = {};
+let lastPendingSig = '';
+let lastDecisionToast = null;
 
-  pendingEl.innerHTML = '';
-  if (pCnt) {
-    pendingEl.style.display = 'flex';
-    pendingEl.style.flexWrap = 'wrap';
-    pendingEl.style.gap = '8px';
-    pendingList.forEach(pd => {
-      const mm = String(Math.floor((pd.remaining_sec || 0) / 60)).padStart(2, '0');
-      const ss = String((pd.remaining_sec || 0) % 60).padStart(2, '0');
-      const txt = includeConv
-        ? `⏱ 倒计时中 · ${pd.conv_title} · ${pd.title}（剩 ${mm}:${ss}）`
-        : `⏱ 倒计时中 · ${pd.title}（剩 ${mm}:${ss}）`;
-      const pill = el('span', 'badge b-ssh', txt);
-      if (includeConv && pd.conv_id) {
-        pill.style.cursor = 'pointer';
-        pill.addEventListener('click', () => { window.location.hash = `#/conv/${pd.conv_id}`; });
-      }
-      pendingEl.appendChild(pill);
-    });
+function makeTwoLineTimeCell(ts) {
+  const td = document.createElement('td');
+  td.className = 'time-cell';
+  if (!ts) {
+    td.textContent = '-';
+    return td;
+  }
+  const dt = new Date(ts * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const datePart = `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  const timePart = `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+  td.title = `${dt.getFullYear()}-${datePart} ${timePart}`;
+  td.appendChild(el('div', 'time-date', datePart));
+  td.appendChild(el('div', 'time-hms', timePart));
+  return td;
+}
+
+function fmtMmSs(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function renderPendingDecisionPanels(convId, pendingList) {
+  const cardEl = document.getElementById('det-pending-decision-card');
+  const cntEl = document.getElementById('det-pending-decision-count');
+  const bodyEl = document.getElementById('det-pending-decision-body');
+  const toastEl = document.getElementById('det-decision-toast');
+  const list = pendingList || [];
+
+  const showToast = lastDecisionToast && lastDecisionToast.convId === convId;
+  if (showToast) {
+    toastEl.style.display = 'flex';
+    toastEl.className = 'dc-toast';
+    toastEl.innerHTML = '';
+    toastEl.appendChild(el('span', '', lastDecisionToast.text));
+    const right = el('div', 'controls');
+    if (lastDecisionToast.copyText) {
+      const cpBtn = el('button', 'btn', '复制唤醒口令');
+      cpBtn.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(lastDecisionToast.copyText); cpBtn.textContent = '已复制'; } catch (e) {}
+      });
+      right.appendChild(cpBtn);
+    }
+    const xBtn = el('button', 'btn', '关闭');
+    xBtn.addEventListener('click', () => { lastDecisionToast = null; renderPendingDecisionPanels(convId, list); });
+    right.appendChild(xBtn);
+    toastEl.appendChild(right);
   } else {
-    pendingEl.style.display = 'none';
+    toastEl.style.display = 'none';
   }
 
+  if (!list.length && !showToast) {
+    cardEl.style.display = 'none';
+    lastPendingSig = '';
+    return;
+  }
+  cardEl.style.display = 'block';
+  cntEl.textContent = list.length ? `${list.length} 个待拍板` : '已提交';
+
+  const sig = convId + '::' + list.map(p => `${p.card_id}:${p.status}:${p.decision_version}`).join('|');
+  if (sig === lastPendingSig) {
+    list.forEach(p => {
+      const b = document.getElementById(`dc-rem-${p.card_id}`);
+      if (b && p.status === 'pending') b.textContent = `⏱ ${fmtMmSs(p.remaining_sec)} 后按推荐结算本卡`;
+    });
+    return;
+  }
+  lastPendingSig = sig;
+  bodyEl.innerHTML = '';
+
+  list.forEach(p => {
+    if (!decisionDrafts[p.card_id]) {
+      const initSel = {};
+      (p.questions || []).forEach(q => {
+        initSel[q.id] = (q.options && q.options.length) ? [q.options[0]] : [];
+      });
+      decisionDrafts[p.card_id] = { selected: initSel, note: '' };
+    }
+    const draft = decisionDrafts[p.card_id];
+    const panel = el('div', 'dc-panel');
+    const head = el('div', 'card-title');
+    head.style.marginBottom = '4px';
+    head.appendChild(el('span', '', p.title || '待确认决策卡'));
+    const stBadge = el(
+      'span',
+      'badge ' + (p.status === 'pending' ? 'b-ssh' : ''),
+      p.status === 'pending' ? `⏱ ${fmtMmSs(p.remaining_sec)} 后按推荐结算本卡` : '🔒 仅手动拍板'
+    );
+    stBadge.id = `dc-rem-${p.card_id}`;
+    head.appendChild(stBadge);
+    panel.appendChild(head);
+    if (p.summary) panel.appendChild(el('div', 'stage-sub', p.summary));
+
+    (p.questions || []).forEach((q, qi) => {
+      const qBox = el('div', 'dc-q');
+      qBox.appendChild(el('div', 'dc-q-title', `${qi + 1}. ${q.question}${q.multi_select ? '（可多选）' : ''}`));
+      (q.options || []).forEach((opt) => {
+        const picked = draft.selected[q.id] || [];
+        const isChk = picked.includes(opt);
+        const lbl = el('label', 'dc-opt' + (isChk ? ' checked' : ''));
+        const inp = document.createElement('input');
+        inp.type = q.multi_select ? 'checkbox' : 'radio';
+        inp.name = `dc-${p.card_id}-${q.id}`;
+        inp.checked = isChk;
+        inp.addEventListener('change', () => {
+          if (q.multi_select) {
+            const s = new Set(draft.selected[q.id] || []);
+            if (inp.checked) s.add(opt); else s.delete(opt);
+            draft.selected[q.id] = Array.from(s);
+          } else {
+            draft.selected[q.id] = [opt];
+          }
+          lastPendingSig = '';
+          renderPendingDecisionPanels(convId, list);
+        });
+        lbl.appendChild(inp);
+        lbl.appendChild(el('span', '', opt));
+        qBox.appendChild(lbl);
+      });
+      panel.appendChild(qBox);
+    });
+
+    const noteInp = document.createElement('input');
+    noteInp.className = 'dc-note';
+    noteInp.type = 'text';
+    noteInp.placeholder = '补充说明或自定义要求（可选）';
+    noteInp.value = draft.note || '';
+    noteInp.addEventListener('input', (ev) => { draft.note = ev.target.value; });
+    panel.appendChild(noteInp);
+
+    const actRow = el('div', 'dc-actions');
+    const submitBtn = el('button', 'btn btn-guard-on', '提交我的选择');
+    submitBtn.addEventListener('click', () => submitDashboardDecision(convId, p, false));
+    actRow.appendChild(submitBtn);
+
+    if (p.allow_unattended) {
+      const autoBtn = el('button', 'btn', '全部按推荐开启托管');
+      autoBtn.style.borderColor = 'var(--primary)';
+      autoBtn.style.color = 'var(--primary)';
+      autoBtn.addEventListener('click', () => submitDashboardDecision(convId, p, true));
+      actRow.appendChild(autoBtn);
+    }
+    if (p.status === 'pending' && p.allow_timeout_settle) {
+      const cancelBtn = el('button', 'btn', '取消倒计时，改为手动');
+      cancelBtn.addEventListener('click', async () => {
+        await fetch('/api/decision/cancel-timeout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ card_id: p.card_id }),
+        });
+        lastPendingSig = '';
+        await poll();
+      });
+      actRow.appendChild(cancelBtn);
+    }
+    panel.appendChild(actRow);
+    bodyEl.appendChild(panel);
+  });
+}
+
+async function submitDashboardDecision(convId, cardObj, enableUnattended) {
+  const draft = decisionDrafts[cardObj.card_id] || { selected: {}, note: '' };
+  const payloadSel = {};
+  (cardObj.questions || []).forEach(q => {
+    if (enableUnattended) {
+      payloadSel[q.id] = (q.options && q.options.length) ? [q.options[0]] : [];
+    } else {
+      payloadSel[q.id] = draft.selected[q.id] || [];
+    }
+  });
+  try {
+    const res = await fetch('/api/decision/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        card_id: cardObj.card_id,
+        selected: payloadSel,
+        note: draft.note || '',
+        enable_unattended: Boolean(enableUnattended),
+      }),
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      alert('提交失败：' + (out.error || '未知错误'));
+      return;
+    }
+    delete decisionDrafts[cardObj.card_id];
+    lastPendingSig = '';
+    if (out.accepted) {
+      const ver = out.decision_version || 1;
+      lastDecisionToast = {
+        convId,
+        text: `✅ 决定已锁定落盘（v${ver}，绝不会被超时覆盖）。复制口令发回对应会话可立即触发执行，或等倒计时结束自动读取你的选择。`,
+        copyText: `已确认 ${cardObj.card_id}`,
+      };
+    } else {
+      lastDecisionToast = {
+        convId,
+        text: `ℹ 该卡已先由其他路径锁定（${out.reason || '已结算'}），已同步最新状态。`,
+        copyText: '',
+      };
+    }
+    await poll();
+  } catch (e) {
+    alert('提交请求异常：' + e.message);
+  }
+}
+
+function renderDetailDecisionsLedger(tbodyEl, countEl, clearBtn, rows) {
+  const list = rows || [];
+  countEl.textContent = `${list.length} 条`;
+  if (clearBtn) clearBtn.disabled = list.length === 0;
   tbodyEl.innerHTML = '';
-  if (!rows || !rows.length) {
+  if (!list.length) {
     const tr = document.createElement('tr');
-    const td = el('td', 'muted', '暂无已结算的托管或超时决策记录');
-    td.colSpan = includeConv ? 6 : 5;
+    const td = el('td', 'empty', '暂无托管或超时决策记录（普通手动提交不入账）');
+    td.colSpan = 5;
     tr.appendChild(td);
     tbodyEl.appendChild(tr);
     return;
@@ -2181,26 +2609,16 @@ function renderDecisionSection(cardEl, countEl, pendingEl, tbodyEl, rows, pendin
     unattended_auto: ['🤖 托管自动采纳', 'b-ok'],
     unattended_skipped: ['⏭ 托管跳过待拍板', 'b-err'],
   };
-  rows.forEach(d => {
+  list.forEach(d => {
     const tr = document.createElement('tr');
-    const tsStr = d.ts ? new Date(d.ts * 1000).toLocaleString() : '-';
-    tr.appendChild(el('td', '', tsStr));
-    if (includeConv) {
-      const tdConv = el('td', '', d.conv_title || '-');
-      if (d.conv_id) {
-        tdConv.style.cursor = 'pointer';
-        tdConv.style.color = 'var(--primary)';
-        tdConv.addEventListener('click', () => { window.location.hash = `#/conv/${d.conv_id}`; });
-      }
-      tr.appendChild(tdConv);
-    }
+    tr.appendChild(makeTwoLineTimeCell(d.ts));
     const [mTxt, mCls] = modeMeta[d.mode] || [d.mode || '-', ''];
     const tdMode = document.createElement('td');
     tdMode.appendChild(el('span', 'badge ' + mCls, mTxt));
     tr.appendChild(tdMode);
     const tdTitle = el('td', '', d.title || '-');
     tdTitle.style.whiteSpace = 'normal';
-    tdTitle.style.minWidth = '140px';
+    tdTitle.style.minWidth = '130px';
     tr.appendChild(tdTitle);
     const tdChosen = el('td', '', d.chosen_summary || '-');
     tdChosen.style.whiteSpace = 'normal';
@@ -2251,7 +2669,8 @@ function renderOverview(data) {
     grid.appendChild(el('div', 'empty', convFilter === 'running' ? '当前没有运行中的 cogpt 会话' : '暂未检测到 cogpt 会话'));
   } else {
     list.forEach(c => {
-      const card = el('div', 'conv-card' + (c.is_running ? ' live' : ''));
+      const pendingCards = c.pending_decisions || [];
+      const card = el('div', 'conv-card' + (c.is_running ? ' live' : '') + (pendingCards.length ? ' has-decision' : ''));
       const head = el('div', 'conv-head');
       head.appendChild(el('h3', 'conv-title', c.title));
       const headRight = el('div', 'conv-head-right');
@@ -2272,6 +2691,16 @@ function renderOverview(data) {
 
       const dirText = c.dirs.length ? c.dirs.join(' · ') : `会话 ID: ${c.id.slice(0, 8)}`;
       card.appendChild(el('div', 'conv-sub', dirText));
+
+      if (pendingCards.length) {
+        const pd = pendingCards[0];
+        const pop = el('div', 'decision-pop-banner');
+        const leftTxt = `🔔 待拍板决策卡：${pd.title}` + (pendingCards.length > 1 ? ` (+${pendingCards.length - 1})` : '');
+        pop.appendChild(el('span', 'decision-pop-title', leftTxt));
+        const rightMeta = el('span', 'badge b-ssh', pd.status === 'pending' ? `⏱ 剩 ${fmtMmSs(pd.remaining_sec)} · 点击决策 →` : '🔒 手动待拍板 · 点击决策 →');
+        pop.appendChild(rightMeta);
+        card.appendChild(pop);
+      }
 
       if (c.active_jobs.length) {
         const j = c.active_jobs[0];
@@ -2327,16 +2756,6 @@ function renderOverview(data) {
       grid.appendChild(card);
     });
   }
-
-  renderDecisionSection(
-    document.getElementById('decisions-card'),
-    document.getElementById('decisions-count'),
-    document.getElementById('decisions-pending'),
-    document.getElementById('decisions-body'),
-    data.decisions || [],
-    data.pending_decisions || [],
-    true
-  );
 
   const uCard = document.getElementById('unassigned-card');
   const uRows = data.unassigned_history || [];
@@ -2480,15 +2899,13 @@ function renderDetail(data, cid) {
   document.getElementById('det-hist-count').textContent = `${c.history.length} 条`;
   renderHistoryRows(document.getElementById('det-hist-body'), c.history);
 
-  // Unattended & timeout decisions for THIS conversation
-  renderDecisionSection(
-    document.getElementById('det-decisions-card'),
-    document.getElementById('det-decisions-count'),
-    document.getElementById('det-decisions-pending'),
+  // Interactive pending decision cards & persistent ledger for THIS conversation
+  renderPendingDecisionPanels(c.id, c.pending_decisions || []);
+  renderDetailDecisionsLedger(
     document.getElementById('det-decisions-body'),
-    c.decisions || [],
-    c.pending_decisions || [],
-    false
+    document.getElementById('det-decisions-count'),
+    document.getElementById('det-decisions-clear'),
+    c.decisions || []
   );
 }
 
@@ -2805,6 +3222,18 @@ document.getElementById('back-btn').addEventListener('click', () => {
 document.getElementById('det-hide-btn').addEventListener('click', () => {
   if (currentConvId) hideConversation(currentConvId);
 });
+document.getElementById('det-decisions-clear').addEventListener('click', async () => {
+  if (!currentConvId) return;
+  if (!window.confirm('确认清空本会话的托管与超时决策台账？')) return;
+  try {
+    await fetch('/api/decisions/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conv_id: currentConvId }),
+    });
+    await poll();
+  } catch (e) {}
+});
 document.getElementById('restore-hidden-btn').addEventListener('click', restoreAllHidden);
 document.getElementById('quota-refresh-btn').addEventListener('click', refreshQuotaNow);
 document.getElementById('guard-btn').addEventListener('click', async () => {
@@ -2939,7 +3368,7 @@ class Handler(BaseHTTPRequestHandler):
             clen = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             clen = 0
-        raw = self.rfile.read(min(max(clen, 0), 4096)) if clen > 0 else b"{}"
+        raw = self.rfile.read(min(max(clen, 0), 32768)) if clen > 0 else b"{}"
         try:
             body = json.loads(raw.decode("utf-8")) if raw else {}
         except Exception:
@@ -2988,6 +3417,30 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 askgpt_guard.dismiss_alert(alert_id=str(body.get("id") or ""))
             self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
+            return
+
+        if parsed.path == "/api/decisions/clear":
+            cid = str(body.get("conv_id") or "")
+            if cid and not SAFE_CONV_RE.match(cid):
+                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid conv_id"}')
+                return
+            removed = clear_decisions_ledger(cid)
+            self._send(200, "application/json; charset=utf-8", json.dumps({"ok": True, "removed": removed}).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/decision/submit":
+            out = submit_decision_card(
+                str(body.get("card_id") or ""),
+                body.get("selected"),
+                str(body.get("note") or ""),
+                bool(body.get("enable_unattended")),
+            )
+            self._send(200 if out.get("ok") else 400, "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/decision/cancel-timeout":
+            out = cancel_decision_card_timeout(str(body.get("card_id") or ""))
+            self._send(200 if out.get("ok") else 400, "application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
             return
 
         if parsed.path == "/api/job/kill":

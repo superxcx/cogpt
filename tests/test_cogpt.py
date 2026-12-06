@@ -244,6 +244,59 @@ class TestCliGuardsAndUi(unittest.TestCase):
             self.assertEqual([r["mode"] for r in rows], ["unattended_skipped", "timeout_recommend"])
             self.assertEqual(rows[0]["conv_title"], "Test Conv")
 
+            # Clear per-conversation ledger leaves other conv records intact
+            ledger.write_text(
+                "\n".join([
+                    json.dumps({"ts": 101, "conv_id": "c1", "mode": "timeout_recommend", "title": "T1"}),
+                    json.dumps({"ts": 102, "conv_id": "c2", "mode": "unattended_auto", "title": "T2"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            try:
+                ui.DECISIONS_LEDGER = ledger
+                removed = ui.clear_decisions_ledger("c1")
+                rem_rows = ui.load_decisions({"c2": {"title": "Conv 2"}}, 50)
+            finally:
+                ui.DECISIONS_LEDGER = orig
+            self.assertEqual(removed, 1)
+            self.assertEqual(len(rem_rows), 1)
+            self.assertEqual(rem_rows[0]["conv_id"], "c2")
+
+            # Dashboard submit & cancel-timeout with per-card lock + ledger filtering
+            cards_dir = Path(td) / "cards"
+            locks_dir = Path(td) / "locks"
+            cards_dir.mkdir()
+            locks_dir.mkdir()
+            card_path = cards_dir / "dc-ui-test1.json"
+            card_path.write_text(json.dumps({
+                "card_id": "dc-ui-test1",
+                "conversation_id": "c1",
+                "title": "UI Submit Card",
+                "questions": [{"id": "q1", "question": "Pick?", "options": ["(Recommended) A", "B"], "multi_select": False}],
+                "status": "pending",
+                "timeout_sec": 600,
+                "allow_timeout_settle": True,
+                "allow_unattended": True,
+                "expires_at": 9999999999,
+                "decision_version": 0,
+            }), encoding="utf-8")
+            ledger2 = Path(td) / "decisions2.jsonl"
+            orig_c, orig_l, orig_led = ui.DECISION_CARDS_DIR, ui.DECISION_LOCKS_DIR, ui.DECISIONS_LEDGER
+            try:
+                ui.DECISION_CARDS_DIR = cards_dir
+                ui.DECISION_LOCKS_DIR = locks_dir
+                ui.DECISIONS_LEDGER = ledger2
+                res_sub = ui.submit_decision_card("dc-ui-test1", {"q1": ["B"]}, "from ui", False)
+                self.assertTrue(res_sub["ok"] and res_sub["accepted"])
+                self.assertEqual(res_sub["card"]["status"], "answered")
+                # Plain manual submit must NOT log to unattended ledger
+                self.assertFalse(ledger2.exists())
+                # Second submit rejected cleanly
+                res_dup = ui.submit_decision_card("dc-ui-test1", {"q1": ["(Recommended) A"]}, "", True)
+                self.assertTrue(res_dup["ok"] and not res_dup["accepted"])
+            finally:
+                ui.DECISION_CARDS_DIR, ui.DECISION_LOCKS_DIR, ui.DECISIONS_LEDGER = orig_c, orig_l, orig_led
+
     def test_installer_model_presets_and_preserve(self):
         with tempfile.TemporaryDirectory() as td:
             sb = Path(td)
