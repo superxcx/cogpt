@@ -2168,7 +2168,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button id="det-decisions-clear" class="btn" title="清空本会话的托管与超时决策台账">清空台账</button>
         </div>
       </div>
-      <div class="table-scroll">
+      <div class="table-wrap">
         <table>
           <thead><tr><th class="time-cell">时间</th><th>类型</th><th>决策事项</th><th>自动采纳 / 跳过结果</th><th>说明</th></tr></thead>
           <tbody id="det-decisions-body"></tbody>
