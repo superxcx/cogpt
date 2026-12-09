@@ -2,7 +2,7 @@
 
 **面向 Linux / WSL2 的多角色 AI 团队协作 Skill（主 Agent 轻量总指挥 + 本地 Codex CLI 后端自动调度、防失控守卫与实时监控中心）。**
 
-零外部 Python 依赖 · 零常驻 MCP 进程 · 直连官方本地 `codex` CLI · 不碰凭证 · 专为复杂软件工程与科研/超算（Slurm）迭代设计。
+核心零外部 Python 依赖 · 核心零常驻进程（可选配 `cogpt-decision` 内联决策卡 MCP App 插件） · 直连官方本地 `codex` CLI · 不碰凭证 · 专为复杂软件工程与科研/超算（Slurm）迭代设计。
 
 ---
 
@@ -38,7 +38,8 @@
 - **0-Token 确定性日志审计**：后台每次执行完自动/按需用确定性脚本扫描真实执行的 Shell/SSH 命令（自动剥离 heredoc 正文、拆解 `ssh` 远端命令），汇总 SSH 主机、Slurm JobID、非零退出码与高危越界操作，**不以模型口头自述“无越界”代替独立审计**。
 - **防误杀自动熔断守卫**：启动前拦截超限 `--resume`（同会话 `≤2` 次、`≥60 轮` 或 `≥120K` 自动要求开新会话），运行中监控真实超算算例/轮询、终端输出预算与上下文/轮次试行上限（退出码 `42` 规范回报）；命令级解析避免把 `cat srun.log`、`rg 'mpirun'`、写 `jobctl.py` 误判为跑算例。
 - **临时会话模式（`--ephemeral`）**：摸底、测试、终审、接力等一次性后台任务默认不落盘，不污染 Codex 桌面端侧边栏；Coder 编码任务默认持久化以保留 `--resume` 与上下文追踪。
-- **官方周额度直读 + 本地实时看板**：通过本机官方 `codex app-server --stdio` 读取周额度（0 Token、不碰凭证），在 `http://127.0.0.1:8765` 实时展示多会话进度、去重净耗 Token、命令流中文摘要以及**每条告警后续实际实施的解决方法**。
+- **官方周额度直读 + 本地实时看板**：通过本机官方 `codex app-server --stdio` 读取周额度（0 Token、不碰凭证），在 `http://127.0.0.1:8765` 实时展示多会话进度、去重净耗 Token、命令流中文摘要、**每条告警后续实际实施的解决方法**，以及可直接在网页端拍板/取消倒计时的待决卡片与全展开会话决策台账。
+- **可选「托管推进模式」与内联倒计时决策卡插件（`plugins/cogpt-decision/`）**：默认先拍板再开工；用户按需口头触发托管或在决策卡点选开启后，常规可逆项自动按推荐推进并记入台账，无法代决项与安全红线永不自动放行并留到最终总结集中拍板（收尾未决手工项自动贴底重弹 1 张纯手动汇总卡，省去往回翻找）；单卡倒计时超时仅结算当前卡，绝不自动开启持续托管。未安装插件时自动退回宿主内置选项卡或文本确认。
 
 ---
 
@@ -76,6 +77,11 @@ cd cogpt
 同时自动安装底层后端到 `~/.local/bin/`、安装 Skill 到 `~/.gemini/config/skills/cogpt/`（可用 `--skill-dir` 指定 Claude Code / Cursor 等目录），并运行 `askgpt --doctor` 完成自检。
 
 如需非交互式安装，可显式指定 `./install.sh --preset recommended` 或 `./install.sh --preset codex-default`。
+
+若使用支持 MCP Apps 的宿主（如 Antigravity）并希望启用内联倒计时决策卡（需 Node.js 20+ 与 `npm`），可追加 `--with-decision-plugin` 一并安装构建（详情见 [plugins/cogpt-decision/README.md](./plugins/cogpt-decision/README.md)）：
+```bash
+./install.sh --with-decision-plugin
+```
 
 如需查看实时监控面板（可选）：
 ```bash
@@ -250,7 +256,11 @@ askgpt --recheck /path/to/repo "核实上轮挡上线问题"
 ## 开发与测试
 
 ```bash
+# 核心 Python 单元测试与脱敏防泄漏检查
 python3 -m unittest discover -s tests -v
+
+# 可选：构建并测试 cogpt-decision 决策卡插件（需 Node.js 20+）
+cd plugins/cogpt-decision && npm ci && npm run build && npm test
 ```
 
 ## License

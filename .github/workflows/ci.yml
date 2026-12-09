@@ -21,9 +21,26 @@ jobs:
           bash -n bin/askgpt
           bash -n install.sh
           bash -n uninstall.sh
+          bash -n plugins/cogpt-decision/bin/decision-server
       - name: Python syntax check
         run: |
           python3 -m py_compile bin/askgpt_guard.py bin/askgpt-ui tests/test_cogpt.py
       - name: Run unit & sanitization tests
         run: |
           python3 -m unittest discover -s tests -v
+
+  plugin-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/cogpt-decision
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install, build, and test cogpt-decision plugin
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test

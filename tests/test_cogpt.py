@@ -333,13 +333,40 @@ class TestCliGuardsAndUi(unittest.TestCase):
             c2 = json.loads(cfg_p.read_text(encoding="utf-8"))
             self.assertEqual(c2["models"], {"coder": "", "reviewer": "", "relay": ""})
 
+    def test_decision_plugin_manifest_and_syntax(self):
+        pdir = REPO_ROOT / "plugins" / "cogpt-decision"
+        self.assertTrue(pdir.is_dir())
+        plugin_meta = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_meta["name"], "cogpt-decision")
+        mcp_cfg = json.loads((pdir / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("decision", mcp_cfg.get("mcpServers", {}))
+        pkg = json.loads((pdir / "package.json").read_text(encoding="utf-8"))
+        self.assertIn("build", pkg.get("scripts", {}))
+        self.assertIn("test", pkg.get("scripts", {}))
+
+        launcher = pdir / "bin" / "decision-server"
+        self.assertTrue(os.access(launcher, os.X_OK), "bin/decision-server must be executable")
+        r_sh = subprocess.run(["bash", "-n", str(launcher)], capture_output=True, text=True)
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+
+        r_inst = subprocess.run(["bash", str(REPO_ROOT / "install.sh"), "--help"], capture_output=True, text=True)
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        self.assertIn("--with-decision-plugin", r_inst.stdout)
+
     def test_repo_sanitization_no_private_leaks(self):
         forbidden = re.compile(
             r"/home/superxcx|13637|xiao_chen_xiang|\bbjm8\b|flowstar|hyStrath|dsmcfoam|v22\.22\.1|Gemini 4 Neon|Hydrogen|flash_lite",
             re.IGNORECASE,
         )
         for p in REPO_ROOT.rglob("*"):
-            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+            if (
+                not p.is_file()
+                or ".git" in p.parts
+                or "__pycache__" in p.parts
+                or "node_modules" in p.parts
+                or (p.parent.name == "dist" and p.name == "card.html")
+                or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp")
+            ):
                 continue
             if p.resolve() == Path(__file__).resolve():
                 continue

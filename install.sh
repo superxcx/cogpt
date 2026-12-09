@@ -7,15 +7,19 @@
 #   ./install.sh --preset codex-default       # Non-interactive: use Codex CLI default model ("")
 #   ./install.sh --skill-dir <DIR>            # Install SKILL.md + references into a custom skill directory
 #   ./install.sh --bin-dir <DIR>              # Install CLI scripts into a custom bin directory
+#   ./install.sh --with-decision-plugin       # Also install & build optional cogpt-decision MCP App plugin (needs Node 20+)
+#   ./install.sh --plugin-dir <DIR>           # Custom target directory for cogpt-decision plugin
 #   ./install.sh --no-config                  # Skip creating ~/.askgpt/config.json
 set -euo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 SKILL_DIR="$HOME/.gemini/config/skills/cogpt"
+PLUGIN_DIR="$HOME/.gemini/config/plugins/cogpt-decision"
 CONFIG_FILE="$HOME/.askgpt/config.json"
 MODE="symlink"
 INIT_CONFIG=1
+WITH_PLUGIN=0
 PRESET=""
 
 while [ $# -gt 0 ]; do
@@ -24,11 +28,13 @@ while [ $# -gt 0 ]; do
     --symlink) MODE="symlink"; shift ;;
     --bin-dir) BIN_DIR="${2:?missing --bin-dir value}"; shift 2 ;;
     --skill-dir) SKILL_DIR="${2:?missing --skill-dir value}"; shift 2 ;;
+    --plugin-dir) PLUGIN_DIR="${2:?missing --plugin-dir value}"; shift 2 ;;
+    --with-decision-plugin) WITH_PLUGIN=1; shift ;;
     --config-file) CONFIG_FILE="${2:?missing --config-file value}"; shift 2 ;;
     --preset) PRESET="${2:?missing --preset value (recommended|codex-default)}"; shift 2 ;;
     --no-config) INIT_CONFIG=0; shift ;;
     -h|--help)
-      sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
@@ -126,6 +132,36 @@ install_item "$REPO_DIR/skill/SKILL.md" "$SKILL_DIR/SKILL.md"
 install_item "$REPO_DIR/skill/references/hpc-scicomp.md" "$SKILL_DIR/references/hpc-scicomp.md"
 
 setup_models_first_time
+
+install_decision_plugin() {
+  local src="$REPO_DIR/plugins/cogpt-decision"
+  if [ ! -d "$src" ]; then
+    echo "[ERROR] 仓库内未找到 plugins/cogpt-decision" >&2
+    exit 1
+  fi
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    echo "[ERROR] 安装 cogpt-decision 插件需要 Node.js 20+ 与 npm，当前未检测到 node/npm。" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$PLUGIN_DIR")"
+  chmod +x "$src/bin/decision-server"
+  if [ "$MODE" = "copy" ] || { [ -d "$PLUGIN_DIR" ] && [ ! -L "$PLUGIN_DIR" ]; }; then
+    mkdir -p "$PLUGIN_DIR/bin" "$PLUGIN_DIR/src"
+    cp -f "$src/plugin.json" "$src/mcp_config.json" "$src/package.json" "$src/package-lock.json" "$src/build.mjs" "$src/test.mjs" "$PLUGIN_DIR/"
+    cp -f "$src/bin/decision-server" "$PLUGIN_DIR/bin/decision-server"
+    cp -f "$src/src/server.mjs" "$src/src/ui.js" "$PLUGIN_DIR/src/"
+    chmod +x "$PLUGIN_DIR/bin/decision-server"
+    (cd "$PLUGIN_DIR" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund) && npm run build)
+  else
+    (cd "$src" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund) && npm run build)
+    ln -sfn "$src" "$PLUGIN_DIR"
+  fi
+  echo "[OK] Installed cogpt-decision MCP App plugin -> $PLUGIN_DIR"
+}
+
+if [ "$WITH_PLUGIN" -eq 1 ]; then
+  install_decision_plugin
+fi
 
 echo "[OK] Installed cogpt CLI -> $BIN_DIR (mode=$MODE)"
 echo "[OK] Installed cogpt skill -> $SKILL_DIR"

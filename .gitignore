@@ -7,3 +7,6 @@ __pycache__/
 *.tmp
 .askgpt/
 config.local.json
+node_modules/
+plugins/cogpt-decision/dist/
+plugins/cogpt-decision/.data/

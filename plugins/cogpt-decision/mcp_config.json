@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "decision": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/decision-server",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

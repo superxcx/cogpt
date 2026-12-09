@@ -1,0 +1,9 @@
+{
+  "name": "cogpt-decision",
+  "displayName": "cogpt 决策卡",
+  "description": "Inline interactive decision card with optional countdown auto-handoff to unattended recommend mode for cogpt workflows.",
+  "suggestedPrompts": [
+    "弹出测试决策卡验证倒计时与点击回传",
+    "用 cogpt 启动团队模式并在拍板时使用倒计时决策卡"
+  ]
+}

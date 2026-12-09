@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+  for c in "$HOME/.local/bin/node" "$HOME/.nvm/versions/node/"*/bin/node /usr/local/bin/node /usr/bin/node; do
+    if [ -x "$c" ]; then
+      NODE_BIN="$c"
+      break
+    fi
+  done
+fi
+if [ -z "$NODE_BIN" ]; then
+  echo "node not found" >&2
+  exit 1
+fi
+exec "$NODE_BIN" "$PLUGIN_ROOT/src/server.mjs" "$@"
