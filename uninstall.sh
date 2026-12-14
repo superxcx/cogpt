@@ -23,9 +23,15 @@ done
 for f in askgpt askgpt_guard.py askgpt-ui; do
   rm -f "$BIN_DIR/$f"
 done
-rm -f "$SKILL_DIR/SKILL.md" "$SKILL_DIR/references/hpc-scicomp.md"
+rm -f "$SKILL_DIR/SKILL.md" "$SKILL_DIR/references/hpc-scicomp.md" "$SKILL_DIR/references/worktree.md"
 rmdir "$SKILL_DIR/references" 2>/dev/null || true
 rmdir "$SKILL_DIR" 2>/dev/null || true
+SKILLS_PARENT="$(dirname "$SKILL_DIR")"
+for sub in cogpt-ask cogpt-do cogpt-agentsmd; do
+  rm -f "$SKILLS_PARENT/$sub/SKILL.md" "$SKILLS_PARENT/$sub/references/templates.md" 2>/dev/null || true
+  rmdir "$SKILLS_PARENT/$sub/references" 2>/dev/null || true
+  rmdir "$SKILLS_PARENT/$sub" 2>/dev/null || true
+done
 
 if [ "$REMOVE_PLUGIN" -eq 1 ] && [ -e "$PLUGIN_DIR" -o -L "$PLUGIN_DIR" ]; then
   if [ -L "$PLUGIN_DIR" ]; then

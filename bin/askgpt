@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# askgpt (cogpt v1.0.0, Linux / WSL2):
-# 面向工程与科研/超算的本地 Codex CLI 多角色调度器（写测分离 · 0-Token 审计 · 自动熔断 · 临时会话 · 实时看板）
+# askgpt (cogpt v2.0.0, Linux / WSL2):
+# 面向工程与科研/超算的本地 Codex CLI 多角色调度器（写测分离 · 0-Token 审计 · 受控实验门禁 · 自动熔断 · Reviewer 默认 Fast · 临时会话 · 实时看板）
 #
 # 可选前置参数（顺序不限）:
-#   [--effort low|medium|high|xhigh|max]  覆盖默认推理强度（也可用 GPT_EFFORT）
-#   [--ssh]                               开放 SSH / 联网权限（仅限 Coder 短冒烟、--test 与 --relay；严禁用于 --review/--recheck/--explore）
+#   [--effort low|medium|high|xhigh|max]  覆盖默认推理强度（也可用 GPT_EFFORT；ASKGPT_BACKEND=wsl|win 可选桥接 Windows codex.exe；ASKGPT_SOL_TIER=priority|fast|ultrafast|default 控制 Reviewer 速度档，默认 priority/Fast）
+#   [--ssh]                               开放 SSH / 联网权限（仅限 Coder 短冒烟、--sol/--reviewer、--test 与 --relay；严禁用于 --review/--recheck/--explore）
 #   [--coder | --astra]                   仅允许搭配 --explore：启用 Coder 只读架构方案/深度根因排查（默认 medium，难点升 high）
+#   [--sol | --reviewer]                  仅允许搭配默认执行模式 (<目录> "任务")：Reviewer 编写脚本或起草报告（默认 low，复杂比较器/主控/报告草案用 high，临时会话，默认 Fast）
 #   [--ephemeral | -e]                    临时会话模式（不落盘、不污染 Codex 侧边栏，不可 --resume；可用 GPT_EPHEMERAL=1 全局开启）
 #   [--persist]                           强制持久化会话（可用 GPT_EPHEMERAL=0 全局关闭默认临时模式）
-#   [--force]                             应急跳过 Coder 熔断拦截
+#   [--allow-reports]                     仅跳过 explore-coder 启动前多报告拦截（仍保留运行期 ≥35 条/256 KiB 强杀守卫）
+#   [--force]                             应急跳过 Coder 全部熔断拦截（前置 + 运行期）
 #
 # 子命令:
-#   askgpt <目录> "任务"                          核心编码 + 管道脚本 + 基础冒烟 (Coder, 默认 high, 持久化)
-#   askgpt --resume <会话ID> <目录> "追加"         同会话短追改 (Coder, 默认 medium, 同会话 ≤2 次)
+#   askgpt <目录> "任务"                          核心编码 + 基础冒烟 (Coder, 默认 high, 持久化；明确局部小改推荐 --ephemeral --effort low)
+#   askgpt --sol <目录> "任务"                    脚本编写与报告草案 (Reviewer, 默认 low, 复杂/报告草案用 high, 默认 Fast, 临时会话)
+#   askgpt --resume <会话ID> <目录> "追加"         同会话短追改 (Coder, 默认 low, 同会话 ≤2 次)
 #   askgpt --explore <目录> "问题" [落盘路径]      陌生大仓库只读摸底 (Reviewer, 默认 medium, read-only, 禁 --ssh, 临时会话)
-#   askgpt --coder --explore <目录> "问题" [路径]  复杂架构方案草稿/深度根因只读排查 (Coder, 默认 medium, read-only + 输出守卫)
-#   askgpt --test <目录> "测试要求"                独立正确性/反例/超算验收测试 (Reviewer, 默认 low; 新建比较器含负样本升 medium)
-#   askgpt --relay <目录> "交接任务"               超算异常/回传失败/缺字段接力与归档 (Relay, 默认 high, 临时会话; 兼容别名 --luna)
-#   askgpt --review <目录> ["验收标准"]            首轮严格只读终审 (Reviewer, 默认 medium, 须是 git 仓库, 禁 --ssh/--coder)
-#   askgpt --recheck <目录> "上轮挡上线清单"       二轮严格只读复审 (Reviewer, 默认 medium, 须是 git 仓库, 禁 --ssh/--coder)
+#   askgpt --coder --explore <目录> "问题" [路径]  复杂架构方案草稿/深度根因只读排查 (Coder, 默认 medium, read-only + 前置/运行期硬守卫)
+#   askgpt --test <目录> "测试要求"                独立正确性/反例/超算验收测试 (Reviewer, 默认 low; 新建比较器含负样本升 high)
+#   askgpt --relay <目录> "交接任务"               超算异常/回传失败/缺字段接力与归档 (Relay, 默认 medium, 复杂对账用 high, 临时会话; 兼容 --luna)
+#   askgpt --review <目录> ["验收标准"]            首轮严格只读终审 (Coder, 默认 medium, 高风险核心改码升 high, 须是 git 仓库, 禁 --ssh)
+#   askgpt --recheck <目录> "上轮挡上线清单"       二轮严格只读复审 (Coder, 默认 medium, 须是 git 仓库, 禁 --ssh)
+#   askgpt --experiment <项目目录> <子命令> [...]   0-Token 受控声明式实验入口（check|bundle|submit|status|watch|collect|wait-and-collect|cancel）
 #   askgpt --image <目录> "画面要求"               出图存入 <目录>/images (Reviewer, 临时会话)
 #   askgpt --research <目录> "问题"                联网调研并附来源 (Reviewer, 临时会话)
 #   askgpt --audit-log <日志文件> [--json]         0-Token 确定性过程日志审计（扫真实 exec/SSH/退出码/高危命令）
@@ -42,7 +46,33 @@ if [ -d "$HOME/.nvm/versions/node" ]; then
 fi
 export PATH="$EXTRA_PATH:$PATH"
 
-CODEX="$(command -v codex || true)"
+ASKGPT_BACKEND="${ASKGPT_BACKEND:-wsl}"
+case "$ASKGPT_BACKEND" in
+  wsl|win) ;;
+  *) echo "不支持的后端 ASKGPT_BACKEND=$ASKGPT_BACKEND（仅支持 wsl / win）" >&2; exit 2 ;;
+esac
+export ASKGPT_BACKEND
+
+CODEX=""
+WIN_SESSIONS_DIR=""
+if [ "$ASKGPT_BACKEND" = "win" ]; then
+  if [ -n "${WIN_CODEX_BIN:-}" ] && [ -x "${WIN_CODEX_BIN}" ]; then
+    CODEX="$WIN_CODEX_BIN"
+  else
+    for cand in /mnt/c/Users/*/AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe; do
+      if [ -x "$cand" ]; then
+        CODEX="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -n "$CODEX" ]; then
+    WIN_USER_DIR="$(printf '%s' "$CODEX" | sed -n 's|^\(/mnt/[a-zA-Z]/Users/[^/]*\)/.*|\1|p')"
+    [ -n "$WIN_USER_DIR" ] && WIN_SESSIONS_DIR="$WIN_USER_DIR/.codex/sessions"
+  fi
+else
+  CODEX="$(command -v codex || true)"
+fi
 STATE_DIR="$HOME/.askgpt"
 ACTIVE_DIR="$STATE_DIR/active"
 LOG="$STATE_DIR/$(date +%Y%m%d-%H%M%S)-$$"
@@ -54,20 +84,21 @@ CFG_CODER_MODEL=""
 CFG_REVIEW_MODEL=""
 CFG_RELAY_MODEL=""
 CFG_EFF_WORK="high"
-CFG_EFF_RESUME="medium"
+CFG_EFF_WORK_SOL="low"
+CFG_EFF_RESUME="low"
 CFG_EFF_EXPLORE="medium"
 CFG_EFF_EXPLORE_CODER="medium"
 CFG_EFF_TEST="low"
 CFG_EFF_REVIEW="medium"
 CFG_EFF_RECHECK="medium"
-CFG_EFF_RELAY="high"
+CFG_EFF_RELAY="medium"
 CFG_EFF_CHECK="low"
+CFG_REVIEWER_TIER="priority"
 CFG_EPHEMERAL="auto"
 
 if [ -f "$GUARD_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
   eval "$(python3 - "$GUARD_SCRIPT" <<'PY' 2>/dev/null || true
 import importlib.util, shlex, sys
-from pathlib import Path
 spec = importlib.util.spec_from_file_location("ag", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -79,14 +110,16 @@ pairs = {
     "CFG_REVIEW_MODEL": m.get("reviewer", ""),
     "CFG_RELAY_MODEL": m.get("relay", ""),
     "CFG_EFF_WORK": e.get("work", "high"),
-    "CFG_EFF_RESUME": e.get("resume", "medium"),
+    "CFG_EFF_WORK_SOL": e.get("work_sol", "low"),
+    "CFG_EFF_RESUME": e.get("resume", "low"),
     "CFG_EFF_EXPLORE": e.get("explore", "medium"),
     "CFG_EFF_EXPLORE_CODER": e.get("explore_coder", "medium"),
     "CFG_EFF_TEST": e.get("test", "low"),
     "CFG_EFF_REVIEW": e.get("review", "medium"),
     "CFG_EFF_RECHECK": e.get("recheck", "medium"),
-    "CFG_EFF_RELAY": e.get("relay", "high"),
+    "CFG_EFF_RELAY": e.get("relay", "medium"),
     "CFG_EFF_CHECK": e.get("check", "low"),
+    "CFG_REVIEWER_TIER": c.get("reviewer_service_tier", "priority"),
     "CFG_EPHEMERAL": c.get("ephemeral_default", "auto"),
 }
 for k, v in pairs.items():
@@ -95,12 +128,22 @@ PY
 )"
 fi
 
+ASKGPT_SOL_TIER="${ASKGPT_SOL_TIER:-$CFG_REVIEWER_TIER}"
+case "$ASKGPT_SOL_TIER" in
+  fast) ASKGPT_SOL_TIER="priority" ;;
+  default|priority|ultrafast) ;;
+  *) echo "不支持的 Reviewer 速度档 ASKGPT_SOL_TIER=$ASKGPT_SOL_TIER（仅支持 default / priority / fast / ultrafast）" >&2; exit 2 ;;
+esac
+export ASKGPT_SOL_TIER
+
 WORK="${COGPT_CODER_MODEL:-$CFG_CODER_MODEL}"
 REVIEW="${COGPT_REVIEW_MODEL:-$CFG_REVIEW_MODEL}"
 RELAY="${COGPT_RELAY_MODEL:-$CFG_RELAY_MODEL}"
 CUSTOM_EFFORT="${GPT_EFFORT:-${SOL_EFFORT:-}}"
 ENABLE_SSH=0
 USE_CODER=0
+USE_SOL=0
+ALLOW_REPORTS=0
 FORCE_MODE=0
 EPHEMERAL_MODE="${GPT_EPHEMERAL:-$CFG_EPHEMERAL}"
 
@@ -116,10 +159,14 @@ while [ $# -gt 0 ]; do
       ENABLE_SSH=1; shift ;;
     --coder|--astra)
       USE_CODER=1; shift ;;
+    --sol|--reviewer)
+      USE_SOL=1; shift ;;
     --ephemeral|-e)
       EPHEMERAL_MODE=1; shift ;;
     --persist)
       EPHEMERAL_MODE=0; shift ;;
+    --allow-reports)
+      ALLOW_REPORTS=1; shift ;;
     --force)
       FORCE_MODE=1; shift ;;
     *)
@@ -127,8 +174,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$USE_CODER" -eq 1 ] && [ "$USE_SOL" -eq 1 ]; then
+  echo "错误: --coder/--astra 与 --sol/--reviewer 不能同时使用" >&2
+  exit 2
+fi
 if [ "$USE_CODER" -eq 1 ] && [ "${1:-}" != "--explore" ]; then
-  echo "错误: --coder / --astra 仅允许搭配 --explore 用于只读架构方案或深度根因排查（严禁用于 --review/--recheck 等独立审测命令）" >&2
+  echo "错误: --coder / --astra 仅允许搭配 --explore 用于只读架构方案或深度根因排查（--review/--recheck 已默认使用 Coder，无需再加 --coder）" >&2
+  exit 2
+fi
+if [ "$USE_SOL" -eq 1 ] && [[ "${1:-}" == -* || -z "${1:-}" ]]; then
+  echo "错误: --sol / --reviewer 仅用于默认执行模式 (askgpt --sol [--effort low|high] <目录> \"任务\")；--explore/--test 本身已默认使用 Reviewer" >&2
   exit 2
 fi
 
@@ -141,8 +196,8 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-RULES='规则：只做任务写明的，只改允许范围内的文件，不顺手加功能；接口已定死的不改。
-任务里的事实和代码或数据对不上时，先停下来指出。不装依赖、不提交、不推送。
+RULES='规则：只做任务写明的，只改允许范围内的文件，不顺手加功能；冻结接口与判据不改。
+分级停手：若派活描述中的字段名、函数签名、局部实现或测试桩细节与真实代码不符，在不突破授权文件、冻结契约、科学语义与安全红线时，以真实代码为准自行纠偏、复测并如实说明；仅当继续执行必须违反冻结契约、扩大授权、改科学语义或放宽生产安全红线时，停手并一次性列清全部阻塞项。不装依赖、不提交、不推送。
 交回前必须运行改动范围内的构建或基础冒烟测试（正式多轮算例/基准验收留给独立审测，不在本会话反复跑完整算例）。
 全链路输出预算纪律：单条送入模型的输出建议控制在 32–64 KiB 内（编译失败优先保留首个错误及上下文，完整输出留盘），单轮累计输出达 128–256 KiB 后改用定向提取与摘要脚本，只返回命中数、少量样本与原始文件路径，不再整段灌入大日志。
 最后用中文交回：改了哪些文件、实际执行的测试命令与退出码、通过/失败/跳过/无法验证项。'
@@ -194,9 +249,10 @@ EXPLORE_ASK='你是代码库只读勘察工程师（严格只读，临时会话�
 4. 待核实假设（无法从静态代码确认的项明确标注“待核实”，严禁臆测）。'
 
 CODER_EXPLORE_ASK='你是资深架构/并行只读方案与根因分析工程师（严格只读，临时会话，不改任何文件）。
-严控读入与输出预算（受输出预算守卫监控）：
-- 优先复用任务指明的已有 plan / explore 产物与报错证据，严禁从零盲扫全仓；
-- 用 rg 定向查定义与调用点，每次仅读必要片段（≤120 行），严禁整文件 cat 多个大文件。
+严控读入、命令数与输出预算（受硬熔断守卫监控：达到 ≥35 条命令、累计 ≥256 KiB 或重复读取循环将自动强杀）：
+- 优先复用任务指明的已有摘要、plan / explore 产物与报错证据，严禁从零盲扫全仓或逐个翻读多份报告/CSV/JSON 原文；
+- 优先用 rg；若环境未装 rg 则直接用 grep / sed / find / python3（严禁反复探测 which rg）；
+- 硬命令预算：全轮尽量控制在 ≤10 条只读命令内，把多文件片段提取与数值统计合并为 1–2 条只读 python3 / bash 摘要脚本，每次只输出命中数、汇总表与精确片段（≤120 行），严禁整文件 cat 或打印整段裸数组。
 请用精炼中文 Markdown 交回：
 1. 关键代码位置（「相对路径:行号」）；
 2. 若为方案起草：给出 1–2 个备选架构/数据布局/通信方案及其取舍、推荐方案与改动文件清单；
@@ -204,7 +260,7 @@ CODER_EXPLORE_ASK='你是资深架构/并行只读方案与根因分析工程师
 3. 待核实假设与风险点（严禁臆测，不改动任何已冻结验收判据）。'
 
 show_help() {
-  sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 need() { [ "$1" -ge "$2" ] || { echo "参数不对，运行 askgpt --help 查看用法" >&2; exit 2; }; }
@@ -302,15 +358,31 @@ run() {  # run <名字> <模型> <档位> <目标目录> <codex 参数...>
   local out="$LOG-$name.md" err="$LOG-$name.log"
   local active_file="$ACTIVE_DIR/$$.json"
   local guard_flag="$STATE_DIR/guard-$$.json"
-  local start_ts dur rc sid codex_pid watch_pid is_ephem
-  local codex_args=()
+  local start_ts dur rc sid codex_pid watch_pid is_ephem req_tier
+  local codex_args=() tier_args=()
   [ -x "$CODEX" ] || { echo "没找到 Codex CLI: 请先安装并登录 @openai/codex，再运行 askgpt --doctor 检查" >&2; exit 1; }
   is_ephem="$(resolve_ephemeral "$name")"
-  if [ "$is_ephem" -eq 1 ] && [ "${1:-}" = "exec" ]; then
+  req_tier="default"
+  case "$name" in
+    work-sol|explore|test|check|image|research)
+      if [ "$ASKGPT_SOL_TIER" != "default" ]; then
+        req_tier="$ASKGPT_SOL_TIER"
+        tier_args=(-c "service_tier=\"$ASKGPT_SOL_TIER\"")
+      fi ;;
+  esac
+  if [ "${1:-}" = "exec" ]; then
     if [ "${2:-}" = "resume" ]; then
-      codex_args=("$1" "$2" "--ephemeral" "${@:3}")
+      if [ "$is_ephem" -eq 1 ]; then
+        codex_args=("$1" "$2" "--ephemeral" "${tier_args[@]}" "${@:3}")
+      else
+        codex_args=("$1" "$2" "${tier_args[@]}" "${@:3}")
+      fi
     else
-      codex_args=("$1" "--ephemeral" "${@:2}")
+      if [ "$is_ephem" -eq 1 ]; then
+        codex_args=("$1" "--ephemeral" "${tier_args[@]}" "${@:2}")
+      else
+        codex_args=("$1" "${tier_args[@]}" "${@:2}")
+      fi
     fi
   else
     codex_args=("$@")
@@ -329,7 +401,7 @@ run() {  # run <名字> <模型> <档位> <目标目录> <codex 参数...>
   fi
   wait "$codex_pid"
   rc=$?
-  [ -n "$watch_pid" ] && kill "$watch_pid" 2>/dev/null || true
+  [ -n "$watch_pid" ] && { kill "$watch_pid" 2>/dev/null || true; wait "$watch_pid" 2>/dev/null || true; }
   set -e
   rm -f "$active_file" 2>/dev/null || true
   dur=$(( $(date +%s) - start_ts ))
@@ -498,6 +570,9 @@ case "${1:-}" in
       SAVE_OUT_FILE="$save_abs"
     fi
     if [ "$USE_CODER" -eq 1 ]; then
+      if [ "$FORCE_MODE" -eq 0 ] && [ "$ALLOW_REPORTS" -eq 0 ] && [ -f "$GUARD_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$3" | python3 "$GUARD_SCRIPT" check-explore "$(realpath -m "$2")" "${ANTIGRAVITY_CONVERSATION_ID:-}" "${WORK:-default}"
+      fi
       lv="$(effort_level "$CFG_EFF_EXPLORE_CODER")"
       model_flags "$WORK"
       run explore-coder "$WORK" "$lv" "$(realpath -m "$2")" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_EXPLORE_CODER")" -s read-only \
@@ -510,6 +585,41 @@ case "${1:-}" in
         --skip-git-repo-check -C "$2" "$EXPLORE_ASK
 勘察问题: $3"
     fi ;;
+  --experiment)
+    need $# 3
+    command -v python3 >/dev/null 2>&1 || { echo "没找到 python3，无法执行受控实验入口" >&2; exit 1; }
+    exp_proj="$(realpath -m "$2")"
+    exp_sub="$3"
+    shift 3
+    case "$exp_sub" in
+      check|bundle|submit|status|watch|collect|wait-and-collect|cancel) ;;
+      *) echo "错误: --experiment 仅支持白名单子命令 check|bundle|submit|status|watch|collect|wait-and-collect|cancel（收到: $exp_sub）" >&2; exit 2 ;;
+    esac
+    exp_runner="$exp_proj/doc/ops/runner/runner.py"
+    exp_assets="$exp_proj/doc/ops/runner/assets.json"
+    if [ ! -f "$exp_runner" ] || [ ! -f "$exp_assets" ]; then
+      echo "错误: 项目未接入受控实验门禁（缺少 $exp_runner 或 $exp_assets），禁止走 --experiment 通道" >&2
+      exit 2
+    fi
+    exp_need_lock=0
+    if [ "$exp_sub" = "bundle" ]; then
+      exp_need_lock=1
+    elif [ "$exp_sub" = "submit" ]; then
+      exp_need_lock=1
+      for _arg in "$@"; do
+        [ "$_arg" = "--dry-run" ] && exp_need_lock=0
+      done
+    fi
+    [ "$exp_need_lock" -eq 1 ] && acquire_dir_lock "$exp_proj"
+    exp_log="$LOG-experiment-$exp_sub.log"
+    exp_start="$(date +%s)"
+    set +e
+    python3 "$exp_runner" "$exp_sub" "$@" > >(tee "$exp_log") 2> >(tee -a "$exp_log" >&2)
+    exp_rc=$?
+    set -e
+    exp_dur=$(( $(date +%s) - exp_start ))
+    record_history "experiment-$exp_sub" "deterministic" "gate" "$exp_dur" "$exp_rc" "$exp_proj" "none" "$exp_log"
+    exit "$exp_rc" ;;
   --quota)
     check_local_ready
     command -v python3 >/dev/null 2>&1 || { echo "没找到 python3，无法读取周额度" >&2; exit 1; }
@@ -567,8 +677,8 @@ $RELAY_ASK$(ssh_note)" ;;
     git rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
       { echo "不是 git 仓库，先 git init 并提交一次"; exit 1; }
     lv="$(effort_level "$CFG_EFF_REVIEW")"
-    model_flags "$REVIEW"
-    run review "$REVIEW" "$lv" "$(pwd)" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_REVIEW")" -s read-only -C . \
+    model_flags "$WORK"
+    run review "$WORK" "$lv" "$(pwd)" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_REVIEW")" -s read-only -C . \
       "$REVIEW_ASK ${3:-}" ;;
   --recheck)
     forbid_ssh_on_readonly "--recheck"
@@ -576,8 +686,8 @@ $RELAY_ASK$(ssh_note)" ;;
     git rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
       { echo "不是 git 仓库，先 git init 并提交一次"; exit 1; }
     lv="$(effort_level "$CFG_EFF_RECHECK")"
-    model_flags "$REVIEW"
-    run recheck "$REVIEW" "$lv" "$(pwd)" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_RECHECK")" -s read-only -C . \
+    model_flags "$WORK"
+    run recheck "$WORK" "$lv" "$(pwd)" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_RECHECK")" -s read-only -C . \
       "$RECHECK_ASK
 上轮【挡上线】清单: $3" ;;
   --image)
@@ -602,9 +712,17 @@ $RELAY_ASK$(ssh_note)" ;;
     echo "未知参数: $1（运行 askgpt --help 查看用法）" >&2; exit 2 ;;
   *)
     need $# 2; acquire_dir_lock "$1"
-    lv="$(effort_level "$CFG_EFF_WORK")"
-    sb="$(sandbox_for workspace-write)"
-    model_flags "$WORK"
-    run work "$WORK" "$lv" "$(realpath -m "$1")" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_WORK")" -s "$sb" \
-      --skip-git-repo-check -C "$1" "$2 $RULES$(ssh_note)" ;;
+    if [ "$USE_SOL" -eq 1 ]; then
+      lv="$(effort_level "$CFG_EFF_WORK_SOL")"
+      sb="$(sandbox_for workspace-write)"
+      model_flags "$REVIEW"
+      run work-sol "$REVIEW" "$lv" "$(realpath -m "$1")" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_WORK_SOL")" -s "$sb" \
+        --skip-git-repo-check -C "$1" "$2 $RULES$(ssh_note)"
+    else
+      lv="$(effort_level "$CFG_EFF_WORK")"
+      sb="$(sandbox_for workspace-write)"
+      model_flags "$WORK"
+      run work "$WORK" "$lv" "$(realpath -m "$1")" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_WORK")" -s "$sb" \
+        --skip-git-repo-check -C "$1" "$2 $RULES$(ssh_note)"
+    fi ;;
 esac

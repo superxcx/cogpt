@@ -314,9 +314,12 @@ class TestCliGuardsAndUi(unittest.TestCase):
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
             c1 = json.loads(cfg_p.read_text(encoding="utf-8"))
-            self.assertEqual(c1["models"]["coder"], "gpt-6.2-astra")
+            self.assertEqual(c1["models"]["coder"], "gpt-6.3-astra")
             self.assertEqual(c1["models"]["reviewer"], "gpt-6.2-sol")
             self.assertEqual(c1["models"]["relay"], "gpt-6-luna")
+            self.assertEqual(c1["reviewer_service_tier"], "priority")
+            for sub in ("cogpt-ask", "cogpt-do", "cogpt-agentsmd"):
+                self.assertTrue((sb / sub / "SKILL.md").exists(), f"Missing installed companion skill {sub}")
 
             # 2. codex-default preset writes empty model strings
             r2 = subprocess.run(
@@ -352,6 +355,66 @@ class TestCliGuardsAndUi(unittest.TestCase):
         r_inst = subprocess.run(["bash", str(REPO_ROOT / "install.sh"), "--help"], capture_output=True, text=True)
         self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
         self.assertIn("--with-decision-plugin", r_inst.stdout)
+
+    def test_explore_launch_gate_and_runtime_circuit_breakers(self):
+        # 1. check-explore launch gate blocks >=3 report/endpoint/csv paths and wildcard globs
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ)
+            env["HOME"] = td
+            # Test via subprocess against check-explore CLI (isolated HOME avoids polluting real ~/.askgpt)
+            bad_cases = [
+                "请读 doc/worklog/report/a.md、doc/worklog/report/b.md、doc/worklog/report/c.md",
+                "核对 doc/worklog/endpoint/a.md、doc/worklog/endpoint/b.md、doc/worklog/endpoint/c.md",
+                "检查 A.CSV、B.CSV、C.CSV",
+                "扫描 doc/worklog/report/*.md",
+            ]
+            for prompt in bad_cases:
+                r = subprocess.run(
+                    ["bash", str(REPO_ROOT / "bin" / "askgpt"), "--coder", "--explore", td, prompt],
+                    capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(r.returncode, 42, f"Should block: {prompt} -> {r.stderr}")
+                self.assertIn("前置拦截", r.stderr)
+
+            ok_cases = [
+                "对比 doc/worklog/plan/p1/a.md、doc/worklog/plan/p2/b.md、doc/worklog/plan/p3/c.md 的方案",
+                "查 doc/worklog/report/a.md:10、doc/worklog/report/a.md:20、doc/worklog/report/a.md:30",
+                "审查 a.cu、b.f90、c.cpp、d.py 与 1 份 doc/worklog/report/r.md",
+            ]
+            for prompt in ok_cases:
+                r = subprocess.run(
+                    ["python3", str(REPO_ROOT / "bin" / "askgpt_guard.py"), "check-explore", td, ""],
+                    input=prompt, capture_output=True, text=True, env=env,
+                )
+                self.assertEqual(r.returncode, 0, f"Should allow: {prompt} -> {r.stderr}")
+
+        # 2. Runtime circuit breaker: >=35 execs -> critical + dedicated solutions
+        with tempfile.TemporaryDirectory() as td:
+            logp = Path(td) / "explore.log"
+            blocks = []
+            for i in range(36):
+                blocks.append(f"exec\n/bin/bash -lc 'echo item_{i}' in /tmp\nsucceeded in 5ms:\nitem_{i}\n")
+            logp.write_text("\n".join(blocks), encoding="utf-8")
+            ev = guard.evaluate_astra_risk("explore-coder", logp, target_dir=td)
+            self.assertEqual(ev["level"], "critical")
+            self.assertIn("explore_exec_crit", ev["trigger_codes"])
+            self.assertTrue(any("0-Token Python" in s["title"] for s in ev["solutions"]))
+
+        # 3. --experiment rejects unregistered project cleanly
+        with tempfile.TemporaryDirectory() as td:
+            r_exp = subprocess.run(
+                ["bash", str(REPO_ROOT / "bin" / "askgpt"), "--experiment", td, "check", "foo.json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_exp.returncode, 2)
+            self.assertIn("未接入受控实验门禁", r_exp.stderr)
+
+        # 4. --sol + --coder conflict blocked
+        r_conf = subprocess.run(
+            ["bash", str(REPO_ROOT / "bin" / "askgpt"), "--coder", "--sol", "/tmp", "task"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_conf.returncode, 2)
 
     def test_repo_sanitization_no_private_leaks(self):
         forbidden = re.compile(

@@ -310,7 +310,8 @@ registerAppTool(
     description:
       "Render an inline interactive decision card in the conversation. Defaults to SAFE MANUAL-ONLY (timeout_sec=0, allow_timeout_settle=false, allow_unattended=false). " +
       "Policy: timeout ONLY settles THIS card using recommended choices and NEVER automatically enables ongoing unattended mode; ongoing unattended mode requires explicit user action (clicking the button or saying so in chat). " +
-      "CRITICAL CALL ORDER when timeout_sec > 0: generate a unique card_id first (e.g. 'dc-20261206-abc123'), call schedule(DurationSeconds=timeout_sec+3, TimerCondition='any', Prompt referencing that exact card_id) BEFORE calling present_decision_card(card_id=...), and make present_decision_card the VERY LAST tool call of your turn so the card stays expanded.",
+      "CRITICAL CALL ORDER when timeout_sec > 0: generate a unique card_id first (e.g. 'dc-20261206-abc123'), call schedule(DurationSeconds=timeout_sec+3, TimerCondition='any', Prompt referencing that exact card_id) BEFORE calling present_decision_card(card_id=...), and make present_decision_card the VERY LAST tool call of your turn so the card stays expanded. " +
+      "CRITICAL LAYOUT ORDER: Output all explanations, tables, and summaries BEFORE calling present_decision_card (in the same assistant message before the tool call or earlier). After present_decision_card returns, reply with AT MOST 1 short sentence (<=20 chars, e.g. '请在上方决策卡拍板。') and NEVER write reports or tables below the card so it stays at the bottom of the chat.",
     inputSchema: z.object({
       card_id: z
         .string()
@@ -404,8 +405,8 @@ registerAppTool(
 
     const c = created.card;
     const instructions = allowTimeout
-      ? `Inline decision card ${c.card_id} created (timeout_sec=${c.timeout_sec}, expires_at=${c.expires_at}, single-card timeout settle only). End your turn NOW without calling any more tools so the inline card stays expanded. When notified of user submit, verify via resolve_decision_card(card_id='${c.card_id}') and cancel the pending timer. If the timer fires first, call resolve_decision_card(card_id='${c.card_id}', mark_timed_out=true).`
-      : `Inline decision card ${c.card_id} created (manual only, no auto-timeout). End your turn NOW without calling any more tools so the inline card stays expanded.`;
+      ? `Inline decision card ${c.card_id} created (timeout_sec=${c.timeout_sec}, expires_at=${c.expires_at}, single-card timeout settle only). End your turn NOW without calling any more tools so the inline card stays expanded. CRITICAL LAYOUT: The card is rendered ABOVE your next message — reply with AT MOST 1 short sentence (<=20 chars, e.g. '请在上方决策卡拍板。') and DO NOT write summaries, tables, or explanations below the card. When notified of user submit, verify via resolve_decision_card(card_id='${c.card_id}') and cancel the pending timer. If the timer fires first, call resolve_decision_card(card_id='${c.card_id}', mark_timed_out=true).`
+      : `Inline decision card ${c.card_id} created (manual only, no auto-timeout). End your turn NOW without calling any more tools so the inline card stays expanded. CRITICAL LAYOUT: The card is rendered ABOVE your next message — reply with AT MOST 1 short sentence (<=20 chars, e.g. '请在上方决策卡拍板。') and DO NOT write summaries, tables, or explanations below the card.`;
 
     return {
       content: [{ type: "text", text: instructions }],

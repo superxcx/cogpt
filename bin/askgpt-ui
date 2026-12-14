@@ -47,12 +47,53 @@ _LOG_TOKENS_CACHE = {}
 _CODEX_INDEX_CACHE = {"ts": 0.0, "by_sid": {}}
 _CODEX_ROLLOUT_CACHE = {}
 _CONV_META_CACHE = {"ts": 0.0, "data": {}}
-TOKENS_TAIL_RE = re.compile(r"(?:^|\n)tokens used\s*\n\s*([\d,]+)")
+TOKENS_TAIL_RE = re.compile(r"(?:^|\r?\n)tokens used[ \t]*\r?\n[ \t]*([\d,]+)[ \t]*(?:\r?\n|$)")
 SID_IN_FILENAME_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 
 
+def _extract_tokens_safe(chunk: str):
+    """Extract final Codex token count without regex backtracking on large/CRLF logs."""
+    matches = TOKENS_TAIL_RE.findall(chunk)
+    if matches:
+        try:
+            return int(matches[-1].replace(",", ""))
+        except ValueError:
+            pass
+    tail_lines = chunk.splitlines()[-80:]
+    for idx in range(len(tail_lines) - 1, -1, -1):
+        if "tokens used" in tail_lines[idx] and idx + 1 < len(tail_lines):
+            m = re.match(r"^\s*([\d,]+)\s*$", tail_lines[idx + 1])
+            if m:
+                try:
+                    return int(m.group(1).replace(",", ""))
+                except ValueError:
+                    pass
+    return None
+
+
+def _codex_sessions_dirs() -> list:
+    dirs = []
+    win_dirs = []
+    try:
+        users_root = Path("/mnt/c/Users")
+        if users_root.is_dir():
+            for u in sorted(users_root.iterdir()):
+                cand = u / ".codex" / "sessions"
+                if cand.is_dir():
+                    win_dirs.append(cand)
+    except OSError:
+        pass
+    backend = os.environ.get("ASKGPT_BACKEND", "wsl").strip().lower()
+    ordered = (win_dirs + [CODEX_SESSIONS_DIR]) if backend == "win" else ([CODEX_SESSIONS_DIR] + win_dirs)
+    for d in ordered:
+        if d.is_dir() and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
 def _get_codex_rollout_path(sid: str):
-    if not sid or sid == "none" or not CODEX_SESSIONS_DIR.is_dir():
+    sdirs = _codex_sessions_dirs()
+    if not sid or sid == "none" or not sdirs:
         return None
     now = time.time()
     if sid in _CODEX_INDEX_CACHE["by_sid"]:
@@ -61,13 +102,14 @@ def _get_codex_rollout_path(sid: str):
             return p
     if now - _CODEX_INDEX_CACHE["ts"] > 4.0 or not _CODEX_INDEX_CACHE["by_sid"]:
         idx = {}
-        try:
-            for fp in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
-                m = SID_IN_FILENAME_RE.search(fp.name)
-                if m:
-                    idx[m.group(1)] = fp
-        except OSError:
-            pass
+        for sdir in sdirs:
+            try:
+                for fp in sdir.rglob("*.jsonl"):
+                    m = SID_IN_FILENAME_RE.search(fp.name)
+                    if m and m.group(1) not in idx:
+                        idx[m.group(1)] = fp
+            except OSError:
+                pass
         _CODEX_INDEX_CACHE["ts"] = now
         _CODEX_INDEX_CACHE["by_sid"] = idx
     return _CODEX_INDEX_CACHE["by_sid"].get(sid)
@@ -168,12 +210,12 @@ def read_log_tokens(log_path: Path) -> int:
             if st.st_size > 65536:
                 f.seek(st.st_size - 65536)
             chunk = f.read().decode("utf-8", errors="replace")
-        matches = TOKENS_TAIL_RE.findall(chunk)
-        if not matches and st.st_size > 65536:
+        v = _extract_tokens_safe(chunk)
+        if v is None and st.st_size > 65536:
             chunk = log_path.read_text(encoding="utf-8", errors="replace")
-            matches = TOKENS_TAIL_RE.findall(chunk)
-        if matches:
-            val = int(matches[-1].replace(",", ""))
+            v = _extract_tokens_safe(chunk)
+        if v is not None:
+            val = v
     except (OSError, ValueError):
         val = 0
     _LOG_TOKENS_CACHE[key] = (st.st_mtime_ns, st.st_size, val)
@@ -388,8 +430,7 @@ def parse_codex_log(log_path: Path, max_tail_lines: int = 80, is_active: bool = 
     session_id = sid_m.group(1) if sid_m else ""
 
     lines = raw.splitlines()
-    tok_matches = TOKENS_TAIL_RE.findall(raw)
-    tokens_used = int(tok_matches[-1].replace(",", "")) if tok_matches else None
+    tokens_used = _extract_tokens_safe(raw)
 
     commands = []
     pending_queue = []  # FIFO queue of command indices launched in parallel batch
@@ -837,14 +878,22 @@ def _describe_followup_run(run: dict, alert_sid: str, is_live: bool = False) -> 
         kind = "luna"
         label = "改派 Relay 接力"
         short = f"Relay (--relay, {effort}{ssh_tag})"
+    elif cmd == "work-sol":
+        kind = "sol_work"
+        label = "改派 Reviewer 编写脚本/草案"
+        short = f"Reviewer (--sol, {effort}{ssh_tag})"
+    elif cmd.startswith("experiment-"):
+        kind = "experiment_gate"
+        label = "执行 0-Token 受控实验门禁"
+        short = f"受控门禁 ({cmd})"
     elif cmd == "test":
         kind = "sol_test"
         label = "改派 Reviewer 独立测试"
         short = f"Reviewer (--test, {effort}{ssh_tag})"
     elif cmd in ("review", "recheck"):
-        kind = "sol_review"
-        label = "转交 Reviewer 只读终审"
-        short = f"Reviewer (--{cmd}, {effort})"
+        kind = "coder_review"
+        label = "转交 Coder 只读终审"
+        short = f"Coder (--{cmd}, {effort})"
     elif cmd in ("explore-coder", "explore-astra"):
         kind = "explore_astra"
         label = "改派 Coder 只读方案/排障"

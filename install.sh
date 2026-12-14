@@ -85,9 +85,9 @@ setup_models_first_time() {
     echo
     echo "=== 首次安装：配置 cogpt 三角色模型（可随时修改 $CONFIG_FILE） ==="
     echo "  1) 推荐三模型分流预设（默认）:"
-    echo "     - Coder    (核心编码 / 架构方案 / 疑难排障): gpt-6.2-astra"
-    echo "     - Reviewer (只读摸底 / 独立测试 / 只读终审): gpt-6.2-sol"
-    echo "     - Relay    (超算长作业等待与归档接力):       gpt-6-luna"
+    echo "     - Coder    (核心编码 / 架构方案 / 独立终审): gpt-6.3-astra"
+    echo "     - Reviewer (只读摸底 / 全部脚本 / 独立测试 / 报告草案，默认 Fast): gpt-6.2-sol"
+    echo "     - Relay    (超算异常与归档接力):           gpt-6-luna"
     echo "  2) 全部沿用本机 Codex CLI 默认模型（~/.codex/config.toml，不指定 -m）"
     echo "  3) 手动输入自定义模型名（某项留空则沿用 Codex 默认模型）"
     printf '请选择模型方案 [1/2/3]（直接回车选 1）: '
@@ -99,27 +99,27 @@ setup_models_first_time() {
 
   case "$choice" in
     1)
-      write_model_config "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6-luna"
-      echo "[INIT] 已写入推荐三模型分流配置 -> $CONFIG_FILE (gpt-6.2-astra / gpt-6.2-sol / gpt-6-luna)" ;;
+      write_model_config "gpt-6.3-astra" "gpt-6.2-sol" "gpt-6-luna"
+      echo "[INIT] 已写入推荐三模型分流配置 -> $CONFIG_FILE (gpt-6.3-astra / gpt-6.2-sol / gpt-6-luna)" ;;
     2)
       write_model_config "" "" ""
       echo "[INIT] 已配置为沿用 Codex CLI 默认模型 -> $CONFIG_FILE" ;;
     3)
       local c_m="" r_m="" l_m=""
-      printf '  Coder    编码模型名 [默认 gpt-6.2-astra，输入 none 留空]: '
+      printf '  Coder    编码模型名 [默认 gpt-6.3-astra，输入 none 留空]: '
       read -r c_m || true
       printf '  Reviewer 审测模型名 [默认 gpt-6.2-sol，输入 none 留空]: '
       read -r r_m || true
       printf '  Relay    接力模型名 [默认 gpt-6-luna，输入 none 留空]: '
       read -r l_m || true
-      [ -z "$c_m" ] && c_m="gpt-6.2-astra"; [ "$c_m" = "none" ] && c_m=""
+      [ -z "$c_m" ] && c_m="gpt-6.3-astra"; [ "$c_m" = "none" ] && c_m=""
       [ -z "$r_m" ] && r_m="gpt-6.2-sol";   [ "$r_m" = "none" ] && r_m=""
       [ -z "$l_m" ] && l_m="gpt-6-luna";    [ "$l_m" = "none" ] && l_m=""
       write_model_config "$c_m" "$r_m" "$l_m"
       echo "[INIT] 已写入自定义模型配置 -> $CONFIG_FILE (Coder=${c_m:-<default>} / Reviewer=${r_m:-<default>} / Relay=${l_m:-<default>})" ;;
     *)
       echo "[WARN] 未识别选项 '$choice'，回退写入推荐预设（选项 1）"
-      write_model_config "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6-luna" ;;
+      write_model_config "gpt-6.3-astra" "gpt-6.2-sol" "gpt-6-luna" ;;
   esac
 }
 
@@ -130,6 +130,21 @@ done
 
 install_item "$REPO_DIR/skill/SKILL.md" "$SKILL_DIR/SKILL.md"
 install_item "$REPO_DIR/skill/references/hpc-scicomp.md" "$SKILL_DIR/references/hpc-scicomp.md"
+[ -f "$REPO_DIR/skill/references/worktree.md" ] && install_item "$REPO_DIR/skill/references/worktree.md" "$SKILL_DIR/references/worktree.md"
+
+SKILLS_PARENT="$(dirname "$SKILL_DIR")"
+for sub in cogpt-ask cogpt-do cogpt-agentsmd; do
+  if [ -f "$REPO_DIR/skills/$sub/SKILL.md" ]; then
+    mkdir -p "$SKILLS_PARENT/$sub"
+    install_item "$REPO_DIR/skills/$sub/SKILL.md" "$SKILLS_PARENT/$sub/SKILL.md"
+    if [ -d "$REPO_DIR/skills/$sub/references" ]; then
+      mkdir -p "$SKILLS_PARENT/$sub/references"
+      for rf in "$REPO_DIR/skills/$sub/references/"*; do
+        [ -f "$rf" ] && install_item "$rf" "$SKILLS_PARENT/$sub/references/$(basename "$rf")"
+      done
+    fi
+  fi
+done
 
 setup_models_first_time
 

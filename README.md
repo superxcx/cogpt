@@ -34,7 +34,9 @@
 
 ## 核心特性
 
-- **写测分离 + 管道与裁判分离 + 拍板前交叉只读预审**：Coder 负责核心代码、构建/提交/采集管道与短冒烟；Reviewer 牢牢掌握基准选择、比较器（新建/修改时带负样本校验）、容差、新/旧二进制核验与严格 `read-only` 终审（脚本层硬锁禁止 `--ssh` 与 `--coder`；`--recheck` 覆盖未提交工作树，不依赖 `HEAD` 移动）；高风险方案在拍板前执行 1 轮交叉只读预审（Coordinator 主笔交 Coder 审，Coder 起草核心方案交 Reviewer `--effort high --explore` 反例核查）；Relay（默认 `high`）作为超算异常/缺字段归档兜底（项目具备幂等 `wait-and-collect` 脚本时正常路径由后台脚本零模型等待归档）。
+- **三模型清晰分工 + Reviewer 默认 Fast + 写测分离**：Coder（默认 `gpt-6.3-astra`）负责核心业务源码（小改 `low` / 推导 `medium` / 核心 `high`）、架构方案与**独立严格只读终审（`--review`/`--recheck`，默认 `medium`）**；Reviewer（默认 `gpt-6.2-sol`，自动开启 Fast `service_tier="priority"`）负责只读摸底、**全部脚本编写（`--sol`，常规 `low` / 复杂比较器与 `report` 草案 `high`，不用 `medium`）**与独立测试；Relay（`gpt-6-luna`，默认 `medium`）作为超算异常/缺字段归档兜底。
+- **0-Token 受控实验门禁（`--experiment`）与防多文件翻读双门禁**：支持 `askgpt --experiment <proj> <check|bundle|submit|status|watch|collect|wait-and-collect|cancel>` 统一受控实验入口并入审计账；`--coder --explore` 新增**启动前 0-Token 拦截**（提示词含 ≥3 份报告/日志/结案/证据/CSV 路径或通配符批量读即返回退出码 `42`，可用 `--allow-reports` 仅跳过前置检查）+ **运行期硬熔断**（≥35 条命令 / ≥256 KiB 累计输出 / ≥20 条且重复循环自动强杀）。
+- **四合一轻量技能套件**：除完整流程 `cogpt`（`skill/SKILL.md`）外，内置 `cogpt-ask`（跨模型只读会诊）、`cogpt-do`（点名模型直派执行）与 `cogpt-agentsmd`（项目级 `AGENTS.md` + `doc/ops/` 多站点工程文档整理），随 `install.sh` 一键安装。
 - **0-Token 确定性日志审计**：后台每次执行完自动/按需用确定性脚本扫描真实执行的 Shell/SSH 命令（自动剥离 heredoc 正文、拆解 `ssh` 远端命令），汇总 SSH 主机、Slurm JobID、非零退出码与高危越界操作，**不以模型口头自述“无越界”代替独立审计**。
 - **防误杀自动熔断守卫**：启动前拦截超限 `--resume`（同会话 `≤2` 次、`≥60 轮` 或 `≥120K` 自动要求开新会话），运行中监控真实超算算例/轮询、终端输出预算与上下文/轮次试行上限（退出码 `42` 规范回报）；命令级解析避免把 `cat srun.log`、`rg 'mpirun'`、写 `jobctl.py` 误判为跑算例。
 - **临时会话模式（`--ephemeral`）**：摸底、测试、终审、接力等一次性后台任务默认不落盘，不污染 Codex 桌面端侧边栏；Coder 编码任务默认持久化以保留 `--resume` 与上下文追踪。
@@ -70,7 +72,7 @@ cd cogpt
 ./install.sh
 ```
 `install.sh` 首次安装时会交互式提示你选择三角色模型配置（随后写入 `~/.askgpt/config.json`，后续重装不会覆盖你的已有配置）；如果你未通过脚本初始化配置，**首次在对话中触发 `cogpt` 时，主 Agent 也会优先通过弹出交互选项卡（`ask_question`；无卡片环境退化为文本）引导你选择并落盘**：
-1. **推荐三模型分流预设（默认推荐）**：`Coder = gpt-6.2-astra`、`Reviewer = gpt-6.2-sol`、`Relay = gpt-6-luna`；
+1. **推荐三模型分流预设（默认推荐）**：`Coder = gpt-6.3-astra`、`Reviewer = gpt-6.2-sol`（默认 Fast）、`Relay = gpt-6-luna`；
 2. **沿用本机 Codex CLI 默认模型**：三个角色均留空 `""`，直接走 `~/.codex/config.toml` 默认模型；
 3. **手动输入自定义模型名**：逐项自定义三个角色模型。
 

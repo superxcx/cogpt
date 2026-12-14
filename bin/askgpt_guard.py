@@ -25,6 +25,29 @@ USER_CFG_FILE = STATE_DIR / "config.json"
 QUOTA_CACHE_FILE = STATE_DIR / "quota_cache.json"
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
+
+def _codex_sessions_dirs() -> list:
+    dirs = []
+    win_candidates = []
+    try:
+        users_root = Path("/mnt/c/Users")
+        if users_root.is_dir():
+            for u in sorted(users_root.iterdir()):
+                cand = u / ".codex" / "sessions"
+                if cand.is_dir():
+                    win_candidates.append(cand)
+    except OSError:
+        pass
+    backend = os.environ.get("ASKGPT_BACKEND", "wsl").strip().lower()
+    ordered = (win_candidates + [CODEX_SESSIONS_DIR]) if backend == "win" else ([CODEX_SESSIONS_DIR] + win_candidates)
+    for d in ordered:
+        try:
+            if d.is_dir() and d not in dirs:
+                dirs.append(d)
+        except OSError:
+            pass
+    return dirs
+
 _QUOTA_LOCK = threading.Lock()
 _QUOTA_MEM = {"mtime_ns": 0, "mono": 0.0, "data": None}
 _QUOTA_REFRESHING = False
@@ -55,6 +78,15 @@ DEFAULT_THRESHOLDS = {
     "turns_warn": 75,           # Yellow warning threshold
     "turns_crit": 130,          # Trial runtime backstop for bundled coding
     "large_uncached_warn": 2,   # Warning only (normal new material reads can also exceed 15K)
+    # Dedicated explore-coder / explore-astra graduated warnings & hard circuit breakers
+    "explore_prompt_reports_crit": 3, # Launch gate: block >=3 report/log/endpoint/evidence/csv paths without --allow-reports
+    "explore_exec_l1": 15,
+    "explore_exec_l2": 25,
+    "explore_exec_crit": 35,          # Hard auto-kill: read-only explore should batch commands
+    "explore_cum_crit": 262144,       # 256 KiB hard auto-kill for read-only explore
+    "explore_loop_exec": 20,          # Loop auto-kill once >=20 execs and repeat_min hits in window
+    "explore_repeat_window": 10,
+    "explore_repeat_min": 4,
 }
 
 DEFAULT_USER_CONFIG = {
@@ -65,15 +97,17 @@ DEFAULT_USER_CONFIG = {
     },
     "efforts": {
         "work": "high",
-        "resume": "medium",
+        "work_sol": "low",
+        "resume": "low",
         "explore": "medium",
         "explore_coder": "medium",
         "test": "low",
         "review": "medium",
         "recheck": "medium",
-        "relay": "high",
+        "relay": "medium",
         "check": "low",
     },
+    "reviewer_service_tier": "priority",
     "ephemeral_default": "auto",
     "extra_solver_keywords": [],
 }
@@ -84,6 +118,7 @@ def load_user_config() -> dict:
     cfg = {
         "models": dict(DEFAULT_USER_CONFIG["models"]),
         "efforts": dict(DEFAULT_USER_CONFIG["efforts"]),
+        "reviewer_service_tier": DEFAULT_USER_CONFIG["reviewer_service_tier"],
         "ephemeral_default": DEFAULT_USER_CONFIG["ephemeral_default"],
         "extra_solver_keywords": [],
         "thresholds": dict(DEFAULT_THRESHOLDS),
@@ -101,6 +136,12 @@ def load_user_config() -> dict:
                         v = raw["efforts"].get(k)
                         if v in ("low", "medium", "high", "xhigh", "max"):
                             cfg["efforts"][k] = v
+                if isinstance(raw.get("reviewer_service_tier"), str):
+                    tier = raw["reviewer_service_tier"].strip().lower()
+                    if tier == "fast":
+                        tier = "priority"
+                    if tier in ("default", "priority", "ultrafast"):
+                        cfg["reviewer_service_tier"] = tier
                 if isinstance(raw.get("ephemeral_default"), (str, int, bool)):
                     cfg["ephemeral_default"] = str(raw["ephemeral_default"]).lower()
                 if isinstance(raw.get("extra_solver_keywords"), list):
@@ -167,16 +208,19 @@ def find_rollout_metrics(session_id: str) -> dict:
         "found": False, "turns": 0, "max_ctx": 0, "gross_tokens": 0,
         "uncached_tokens": 0, "output_tokens": 0, "large_uncached_turns": 0,
     }
-    if not session_id or session_id == "none" or not CODEX_SESSIONS_DIR.is_dir():
+    if not session_id or session_id == "none":
         return empty
     fp = None
-    try:
-        for p in CODEX_SESSIONS_DIR.rglob(f"*{session_id}*.jsonl"):
-            if p.is_file():
-                fp = p
-                break
-    except OSError:
-        return empty
+    for sdir in _codex_sessions_dirs():
+        try:
+            for p in sdir.rglob(f"*{session_id}*.jsonl"):
+                if p.is_file():
+                    fp = p
+                    break
+        except OSError:
+            continue
+        if fp:
+            break
     if not fp:
         return empty
 
@@ -444,6 +488,8 @@ def inspect_astra_log(log_path: Path) -> dict:
     lines = raw.splitlines()
     n = len(lines)
     i = 0
+    recent_sigs = []
+    last_cmd_fp = ""
     while i < n:
         s = lines[i].strip()
         if s == "exec" and i + 1 < n:
@@ -460,6 +506,7 @@ def inspect_astra_log(log_path: Path) -> dict:
                     j += 1
                     if re.search(r"['\"] in /\S+\s*$", nxt):
                         break
+            last_cmd_fp = re.sub(r"\s+", " ", " ".join(cmd_lines)).strip()[:240]
             ana = analyze_exec_command(cmd_lines)
             if ana["is_poll"]:
                 res["poll_execs"] += 1
@@ -483,11 +530,19 @@ def inspect_astra_log(log_path: Path) -> dict:
                 res["max_output_bytes"] = out_bytes
             if out_bytes >= THRESHOLDS["big_read_bytes"]:
                 res["big_read_execs"] += 1
+            if last_cmd_fp:
+                recent_sigs.append((last_cmd_fp, out_bytes))
             i = j
             continue
 
         i += 1
 
+    win = THRESHOLDS.get("explore_repeat_window", 10)
+    tail = recent_sigs[-win:] if win > 0 else recent_sigs
+    counts = {}
+    for sig in tail:
+        counts[sig] = counts.get(sig, 0) + 1
+    res["recent_repeat_max"] = max(counts.values()) if counts else 0
     res["max_output_kb"] = round(res["max_output_bytes"] / 1024.0, 1)
     res["total_output_kb"] = round(res["total_output_bytes"] / 1024.0, 1)
     return res
@@ -505,6 +560,17 @@ def build_solutions(trigger_codes: list, target_dir: str = "<项目目录>") -> 
             "title": "长作业优先用已验证的单入口 wait-and-collect 后台归档，异常/缺字段再派 --relay (high)",
             "detail": "长作业 submit 拿到 JobID 并写入 manifest.json 后立即返回 handoff：若项目已具备幂等 wait-and-collect 后台脚本，正常路径可零模型等待归档；尚无该脚本或遇异常退出、SSH 断连未知、摘要缺字段时，唤起 askgpt --ssh --relay（默认 high，要求仅核对状态和回传归档）。注意：终止本地进程不会取消已提交的远端 Slurm 作业，请先按 manifest.json 中的 run-id / JobID 对账远端状态，切勿盲目重提！",
             "cmd": f'askgpt --ssh --relay "{target_dir}" "按现有 manifest.json 与同一 JobID 仅核对状态并完成 collect 归档"',
+        })
+    if any(c in trigger_codes for c in ("explore_exec_crit", "explore_cum_crit", "explore_loop_crit", "explore_budget_l1", "explore_budget_l2")):
+        sols.append({
+            "title": "总指挥先跑 1 条本地 0-Token Python 摘要脚本，再把精简指标表喂给 Coder",
+            "detail": "只读分析严禁让 Coder 碎步翻读多份报告/CSV/JSON；先在本地脚本一次性提取结构化统计与精确「文件:行号」，把摘要传给 Coder（命令预算 ≤10 条）。",
+            "cmd": "",
+        })
+        sols.append({
+            "title": "广域多文件摸底改派 Reviewer（默认 Fast）",
+            "detail": "需要跨多份报告/目录盘点时改走 `askgpt --explore`（Reviewer Fast），整理完核心疑点后再点名 Coder 复核关键架构或源码片段。",
+            "cmd": f'askgpt --explore "{target_dir}" "先盘点相关报告与关键文件:行号，汇总为紧凑表格"',
         })
     if "big_read" in trigger_codes or "ctx_overflow" in trigger_codes:
         sols.append({
@@ -596,16 +662,29 @@ def evaluate_astra_risk(
         elif ht >= THRESHOLDS["heavy_test_warn"] or pl >= THRESHOLDS["poll_warn"] or tp >= THRESHOLDS["test_or_poll_warn"]:
             bump("warn", "heavy_test", f"Coder 出现多次超算算例/轮询操作（测试 {ht} 次、轮询 {pl} 次）")
 
-        # 3. Output budget
+        # 3. Output budget + dedicated explore-coder / explore-astra hard circuit breakers
         br = log_info["big_read_execs"]
         max_b = log_info["max_output_bytes"]
         mkb = log_info["max_output_kb"]
         tot_b = log_info["total_output_bytes"]
         tkb = log_info["total_output_kb"]
+        ec = log_info["exec_count"]
+        rep_max = log_info.get("recent_repeat_max", 0)
         if max_b >= THRESHOLDS["single_read_crit"]:
             bump("critical", "big_read", f"Coder 单条命令输出极端过大（{mkb} KiB ≥{THRESHOLDS['single_read_crit'] // 1024} KiB），已触发兜底熔断")
         elif tot_b >= THRESHOLDS["cum_read_crit"]:
             bump("critical", "big_read", f"Coder 本轮累计终端输出极端超预算（{tkb} KiB ≥{THRESHOLDS['cum_read_crit'] // 1024} KiB），已触发兜底熔断")
+        elif cmd in ("explore-coder", "explore-astra"):
+            if ec >= THRESHOLDS["explore_exec_crit"]:
+                bump("critical", "explore_exec_crit", f"Coder 只读深查命令次数越线（{ec} 条命令 ≥{THRESHOLDS['explore_exec_crit']} 条 / 累计 {tkb} KiB），已触发自动熔断；请由总指挥先用 1 条本地脚本摘要再派 Coder")
+            elif tot_b >= THRESHOLDS["explore_cum_crit"]:
+                bump("critical", "explore_cum_crit", f"Coder 只读深查累计终端输出越线（{tkb} KiB ≥{THRESHOLDS['explore_cum_crit'] // 1024} KiB / {ec} 条命令），已触发自动熔断")
+            elif ec >= THRESHOLDS["explore_loop_exec"] and rep_max >= THRESHOLDS["explore_repeat_min"]:
+                bump("critical", "explore_loop_crit", f"Coder 只读深查陷入重复读取循环（{ec} 条命令 / 近 {THRESHOLDS['explore_repeat_window']} 条重复 {rep_max} 次），已触发自动熔断")
+            elif ec >= THRESHOLDS["explore_exec_l2"] or tot_b >= THRESHOLDS["cum_read_warn"]:
+                bump("warn", "explore_budget_l2", f"Coder 只读深查进入深黄灯（{ec} 条命令 / 累计 {tkb} KiB，≥{THRESHOLDS['explore_exec_l2']} 条或 128 KiB），请立即收敛并停止扩展取证")
+            elif ec >= THRESHOLDS["explore_exec_l1"] or max_b >= THRESHOLDS["single_read_warn"]:
+                bump("warn", "explore_budget_l1", f"Coder 只读深查达到提醒线（{ec} 条命令 / 单条最大 {mkb} KiB / 累计 {tkb} KiB，≥{THRESHOLDS['explore_exec_l1']} 条或单条 32 KiB），请合并为 1–2 条脚本")
         elif tot_b >= THRESHOLDS["cum_read_summary"]:
             bump("warn", "big_read", f"Coder 本轮累计输出达 {tkb} KiB（≥{THRESHOLDS['cum_read_summary'] // 1024} KiB），请改为定向摘要提取，避免整段灌入")
         elif tot_b >= THRESHOLDS["cum_read_warn"] or max_b >= THRESHOLDS["single_read_warn"]:
@@ -1231,6 +1310,69 @@ def _cli_main():
         else:
             print(format_audit_text(res))
         sys.exit(0 if res.get("ok") else 1)
+    if action == "check-explore":
+        # check-explore <target_dir> <conv_id> [coder_model] (reads prompt from stdin)
+        tdir = sys.argv[2] if len(sys.argv) > 2 else ""
+        cid = sys.argv[3] if len(sys.argv) > 3 else ""
+        coder_model = sys.argv[4] if len(sys.argv) > 4 else (USER_CONFIG["models"].get("coder") or "default")
+        prompt_text = sys.stdin.read()
+        delim = r"[^\s`'\"、。，；：（）【】《》“”‘’<>()\[\],;:]"
+        pat = re.compile(
+            r"(?:(?:doc/)?worklog/(?:report|log|endpoint)/" + delim + r"+|"
+            r"(?:[A-Za-z0-9_./-]+/)?evidence/" + delim + r"*|"
+            r"[A-Za-z0-9_./-]+\.(?:csv|tsv|jsonl|log)(?=$|[\s`'\"、。，；：（）【】《》“”‘’<>()\[\],;:]))",
+            re.IGNORECASE,
+        )
+        src_ext_re = re.compile(
+            r"\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh|f|f90|f95|py|sh|bash|rs|go|ts|tsx|js|mjs|cmake)$",
+            re.IGNORECASE,
+        )
+        raw_hits = pat.findall(prompt_text)
+        uniq_hits = []
+        wildcard_hits = []
+        seen = set()
+        for h in raw_hits:
+            norm = h.rstrip(".,;:）)】`'\"").strip()
+            norm = re.sub(r":\d+(?:[-–]\d+)?$", "", norm)
+            if not norm or src_ext_re.search(norm):
+                continue
+            key = norm.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq_hits.append(norm)
+            if "*" in norm or "?" in norm or "{" in norm:
+                wildcard_hits.append(norm)
+        crit_n = THRESHOLDS["explore_prompt_reports_crit"]
+        if len(uniq_hits) >= crit_n or wildcard_hits:
+            sample = (wildcard_hits + [x for x in uniq_hits if x not in wildcard_hits])[:6]
+            if wildcard_hits and len(uniq_hits) < crit_n:
+                msg = f"explore-coder 提示词包含通配符批量报告/证据/数据读取（{', '.join(wildcard_hits[:3])}），易引发 Coder 碎步翻读多文件"
+            else:
+                msg = f"explore-coder 提示词直喂 {len(uniq_hits)} 份报告/日志/证据/CSV 路径（≥{crit_n} 份），易引发 Coder 碎步翻读多文件"
+            append_alert({
+                "conv_id": cid,
+                "pid": os.getppid(),
+                "cmd": "explore-coder",
+                "model": coder_model,
+                "dir": tdir,
+                "session_id": "none",
+                "level": "critical",
+                "action": "blocked",
+                "triggers": [{"level": "critical", "code": "explore_multi_report_prompt", "message": msg}],
+                "metrics": {"report_evidence_paths": len(uniq_hits), "wildcard_hits": wildcard_hits[:4], "samples": sample},
+                "solutions": build_solutions(["explore_exec_crit"], tdir),
+            })
+            print("⛔ [Coder 前置拦截] 检测到只读深查提示词直接列出了过多/批量报告、证据或数据路径（0 Token 止损）：", file=sys.stderr)
+            print(f"  - {msg}", file=sys.stderr)
+            print("  - 命中样例: " + ", ".join(sample), file=sys.stderr)
+            print("✅ 正确做法：", file=sys.stderr)
+            print("  1. 总指挥先运行 1 条本地 0-Token Python 脚本提取结构化统计表与精确「文件:行号」，再把精简摘要传给 Coder；", file=sys.stderr)
+            print("  2. 若仅为广域多文件盘点，请改派 Reviewer（默认 Fast）执行 `askgpt --explore`；", file=sys.stderr)
+            print("  3. 若确需 Coder 亲自直读上述多份文件，请附加 `--allow-reports`（仅跳过前置拦截，仍保留运行期熔断保护）或 `--force`。", file=sys.stderr)
+            sys.exit(42)
+        sys.exit(0)
+
     if action == "check-resume":
         # check-resume <sid> <target_dir> <conv_id> [model]
         sid = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -1308,9 +1450,9 @@ def _cli_main():
             if not cfg.get("auto_kill", True):
                 continue
             if ev["level"] == "critical":
-                # IMPORTANT: Persist alert & atomic guard_flag BEFORE sending SIGTERM
-                # so parent askgpt wait() never misses the flag and always exits 42.
-                alert = append_alert({
+                # Write guard_flag BEFORE sending SIGTERM so parent askgpt wait() never misses exit 42,
+                # then record actual termination outcome in alerts.jsonl.
+                payload = {
                     "conv_id": cid,
                     "pid": parent_pid,
                     "codex_pid": codex_pid,
@@ -1323,15 +1465,22 @@ def _cli_main():
                     "triggers": ev["triggers"],
                     "metrics": ev["metrics"],
                     "solutions": ev["solutions"],
-                })
+                }
                 if flag_file:
                     try:
                         tmp_f = flag_file.with_suffix(".json.tmp")
-                        tmp_f.write_text(json.dumps(alert, ensure_ascii=False), encoding="utf-8")
+                        tmp_f.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                         os.replace(tmp_f, flag_file)
-                    except OSError:
-                        pass
-                terminate_astra_job(0, codex_pid=codex_pid)
+                    except OSError as exc:
+                        try:
+                            with (STATE_DIR / "guard_errors.log").open("a", encoding="utf-8") as ef:
+                                ef.write(f"{datetime.datetime.now().isoformat()} flag_write_failed {flag_file}: {exc}\n")
+                        except OSError:
+                            pass
+                term_ok = bool(terminate_astra_job(0, codex_pid=codex_pid))
+                payload["action"] = "terminated" if term_ok else "terminate_failed"
+                payload["terminate_ok"] = term_ok
+                append_alert(payload)
                 sys.exit(0)
 
 
