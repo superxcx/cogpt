@@ -416,6 +416,47 @@ class TestCliGuardsAndUi(unittest.TestCase):
         )
         self.assertEqual(r_conf.returncode, 2)
 
+        # 5. Subcommand-after global flags (--review --ssh, --explore --coder) work cleanly without breaking --experiment
+        r_rev_ssh = subprocess.run(
+            ["bash", str(REPO_ROOT / "bin" / "askgpt"), "--review", "--ssh", "/tmp"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_rev_ssh.returncode, 2)
+        self.assertIn("禁止搭配 --ssh", r_rev_ssh.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ)
+            env["HOME"] = td
+            r_exp_cod = subprocess.run(
+                ["bash", str(REPO_ROOT / "bin" / "askgpt"), "--explore", "--coder", td,
+                 "读 doc/worklog/report/a.md、doc/worklog/report/b.md、doc/worklog/report/c.md"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(r_exp_cod.returncode, 42)
+
+            # 6. Round-1 warn-only guard for work-sol and review (never kills half-written scripts)
+            sol_log = Path(td) / "sol.log"
+            sol_log.write_text("\n".join(f"exec\n/bin/bash -lc 'echo {i}' in /tmp\nsucceeded in 2ms:\n" + ("x" * 16000) + "\n" for i in range(40)), encoding="utf-8")
+            ev_sol = guard.evaluate_astra_risk("work-sol", sol_log, target_dir=td)
+            self.assertEqual(ev_sol["level"], "warn")
+            self.assertIn("sol_budget_extreme", ev_sol["trigger_codes"])
+            self.assertTrue(any("收敛 work-sol" in s["title"] for s in ev_sol["solutions"]))
+
+            rev_log = Path(td) / "rev.log"
+            rev_log.write_text("\n".join(f"exec\n/bin/bash -lc 'echo {i}' in /tmp\nsucceeded in 2ms:\nok\n" for i in range(22)), encoding="utf-8")
+            ev_rev = guard.evaluate_astra_risk("review", rev_log, target_dir=td)
+            self.assertEqual(ev_rev["level"], "warn")
+            self.assertIn("review_budget_l1", ev_rev["trigger_codes"])
+
+            # 7. check-sol-prompt is non-blocking (rc=0) with stderr tip
+            r_sol_p = subprocess.run(
+                ["python3", str(REPO_ROOT / "bin" / "askgpt_guard.py"), "check-sol-prompt", td, ""],
+                input="汇总 doc/worklog/report/a.md、doc/worklog/report/b.md、doc/worklog/report/c.md",
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(r_sol_p.returncode, 0)
+            self.assertIn("输入收敛提醒", r_sol_p.stderr)
+
     def test_repo_sanitization_no_private_leaks(self):
         forbidden = re.compile(
             r"/home/superxcx|13637|xiao_chen_xiang|\bbjm8\b|flowstar|hyStrath|dsmcfoam|v22\.22\.1|Gemini 4 Neon|Hydrogen|flash_lite",

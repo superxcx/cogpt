@@ -87,6 +87,13 @@ DEFAULT_THRESHOLDS = {
     "explore_loop_exec": 20,          # Loop auto-kill once >=20 execs and repeat_min hits in window
     "explore_repeat_window": 10,
     "explore_repeat_min": 4,
+    # Round-1 observe/warn-only budgets for work-sol / test / review / recheck / explore (never kills half-written scripts)
+    "sol_exec_l1": 20,
+    "sol_exec_l2": 35,
+    "sol_cum_l1": 131072,             # 128 KiB
+    "sol_cum_l2": 262144,             # 256 KiB
+    "review_exec_l1": 20,
+    "review_cum_l1": 131072,          # 128 KiB
 }
 
 DEFAULT_USER_CONFIG = {
@@ -572,6 +579,18 @@ def build_solutions(trigger_codes: list, target_dir: str = "<项目目录>") -> 
             "detail": "需要跨多份报告/目录盘点时改走 `askgpt --explore`（Reviewer Fast），整理完核心疑点后再点名 Coder 复核关键架构或源码片段。",
             "cmd": f'askgpt --explore "{target_dir}" "先盘点相关报告与关键文件:行号，汇总为紧凑表格"',
         })
+    if any(c in trigger_codes for c in ("sol_budget_l1", "sol_budget_l2", "sol_budget_extreme", "sol_multi_report_prompt")):
+        sols.append({
+            "title": "收敛 work-sol 单次范围并复用已有公共模块/摘要",
+            "detail": "将多脚本或大批历史回放拆单；多报告/CSV 起草 report 前先由总指挥跑 1 条本地 0-Token Python 摘要脚本；实验脚本优先走 `askgpt --experiment` 或直接复用 `doc/ops/runner/gates.py` 公共解析函数。",
+            "cmd": "",
+        })
+    if any(c in trigger_codes for c in ("review_budget_l1", "review_budget_l2")):
+        sols.append({
+            "title": "终审/摸底合并只读查询并复用归档摘要",
+            "detail": "提示词里给出精确「文件:行号」与 0-Token 预提证据表，合并为 1–2 条只读脚本核验，避免整段翻读大日志。",
+            "cmd": "",
+        })
     if "big_read" in trigger_codes or "ctx_overflow" in trigger_codes:
         sols.append({
             "title": "按输出预算控量（单条建议 ≤32–64 KiB，累计 ≥128–256 KiB 转定向摘要）",
@@ -602,8 +621,9 @@ def evaluate_astra_risk(
     prior_resumes: int = None,
     is_launch_check: bool = False,
 ) -> dict:
-    """Evaluate Coder guardrail risk level ('ok' | 'warn' | 'critical') with exact triggers & solutions."""
-    if cmd not in ("work", "resume", "explore-coder", "explore-astra"):
+    """Evaluate guardrail risk level ('ok' | 'warn' | 'critical') with mode-specific budgets & solutions."""
+    watched_cmds = ("work", "resume", "explore-coder", "explore-astra", "work-sol", "test", "review", "recheck", "explore")
+    if cmd not in watched_cmds:
         return {"level": "ok", "triggers": [], "trigger_codes": [], "metrics": {}, "solutions": []}
 
     log_info = inspect_astra_log(log_path) if (log_path and not is_launch_check) else {
@@ -662,7 +682,7 @@ def evaluate_astra_risk(
         elif ht >= THRESHOLDS["heavy_test_warn"] or pl >= THRESHOLDS["poll_warn"] or tp >= THRESHOLDS["test_or_poll_warn"]:
             bump("warn", "heavy_test", f"Coder 出现多次超算算例/轮询操作（测试 {ht} 次、轮询 {pl} 次）")
 
-        # 3. Output budget + dedicated explore-coder / explore-astra hard circuit breakers
+        # 3. Output budget + mode-specific rules (Round-1 warn-only for work-sol/test/review/recheck/explore; hard backstops preserved for work/resume/explore-coder)
         br = log_info["big_read_execs"]
         max_b = log_info["max_output_bytes"]
         mkb = log_info["max_output_kb"]
@@ -670,7 +690,19 @@ def evaluate_astra_risk(
         tkb = log_info["total_output_kb"]
         ec = log_info["exec_count"]
         rep_max = log_info.get("recent_repeat_max", 0)
-        if max_b >= THRESHOLDS["single_read_crit"]:
+        if cmd in ("work-sol", "test"):
+            if max_b >= THRESHOLDS["single_read_crit"] or tot_b >= THRESHOLDS["cum_read_crit"]:
+                bump("warn", "sol_budget_extreme", f"Reviewer ({cmd}) 终端输出极端偏高（单条最大 {mkb} KiB / 累计 {tkb} KiB / {ec} 条命令，首轮仅预警不强杀以防半成品），后续请拆单并先做 0-Token 摘要")
+            elif ec >= THRESHOLDS["sol_exec_l2"] or tot_b >= THRESHOLDS["sol_cum_l2"]:
+                bump("warn", "sol_budget_l2", f"Reviewer ({cmd}) 进入二级预警（{ec} 条命令 / 累计 {tkb} KiB，≥{THRESHOLDS['sol_exec_l2']} 条或 256 KiB），建议尽快收尾并收敛范围")
+            elif ec >= THRESHOLDS["sol_exec_l1"] or tot_b >= THRESHOLDS["sol_cum_l1"] or max_b >= THRESHOLDS["single_read_warn"]:
+                bump("warn", "sol_budget_l1", f"Reviewer ({cmd}) 达到一级预警（{ec} 条命令 / 单条最大 {mkb} KiB / 累计 {tkb} KiB，≥{THRESHOLDS['sol_exec_l1']} 条或 128 KiB），请避免无界翻读")
+        elif cmd in ("review", "recheck", "explore"):
+            if ec >= THRESHOLDS["sol_exec_l2"] or tot_b >= THRESHOLDS["sol_cum_l2"]:
+                bump("warn", "review_budget_l2", f"只读审测 ({cmd}) 进入二级预警（{ec} 条命令 / 累计 {tkb} KiB，≥{THRESHOLDS['sol_exec_l2']} 条或 256 KiB），请收敛并输出结论")
+            elif ec >= THRESHOLDS["review_exec_l1"] or tot_b >= THRESHOLDS["review_cum_l1"] or max_b >= THRESHOLDS["single_read_warn"]:
+                bump("warn", "review_budget_l1", f"只读审测 ({cmd}) 达到一级预警（{ec} 条命令 / 单条最大 {mkb} KiB / 累计 {tkb} KiB），建议合并只读命令")
+        elif max_b >= THRESHOLDS["single_read_crit"]:
             bump("critical", "big_read", f"Coder 单条命令输出极端过大（{mkb} KiB ≥{THRESHOLDS['single_read_crit'] // 1024} KiB），已触发兜底熔断")
         elif tot_b >= THRESHOLDS["cum_read_crit"]:
             bump("critical", "big_read", f"Coder 本轮累计终端输出极端超预算（{tkb} KiB ≥{THRESHOLDS['cum_read_crit'] // 1024} KiB），已触发兜底熔断")
@@ -690,8 +722,8 @@ def evaluate_astra_risk(
         elif tot_b >= THRESHOLDS["cum_read_warn"] or max_b >= THRESHOLDS["single_read_warn"]:
             bump("warn", "big_read", f"Coder 终端输出达到提醒线（单条最大 {mkb} KiB / 累计 {tkb} KiB，≥{THRESHOLDS['single_read_warn'] // 1024}/{THRESHOLDS['cum_read_warn'] // 1024} KiB），建议改用定向提取或摘要")
 
-        # 4. Live rollout context / turns / large uncached input (warning only for uncached)
-        if ro.get("found"):
+        # 4. Live rollout context / turns / large uncached input (only for persistent work/resume sessions)
+        if cmd in ("work", "resume") and ro.get("found"):
             ctx = ro.get("max_ctx", 0)
             turns = ro.get("turns", 0)
             lu = ro.get("large_uncached_turns", ro.get("cache_misses", 0))
@@ -1310,6 +1342,52 @@ def _cli_main():
         else:
             print(format_audit_text(res))
         sys.exit(0 if res.get("ok") else 1)
+    if action == "check-sol-prompt":
+        # Non-blocking warn-only input-convergence reminder for work-sol (P1-1)
+        tdir = sys.argv[2] if len(sys.argv) > 2 else ""
+        cid = sys.argv[3] if len(sys.argv) > 3 else ""
+        sol_model = sys.argv[4] if len(sys.argv) > 4 else (USER_CONFIG["models"].get("reviewer") or "default")
+        prompt_text = sys.stdin.read()
+        delim = r"[^\s`'\"、。，；：（）【】《》“”‘’<>()\[\],;:]"
+        pat = re.compile(
+            r"(?:(?:doc/)?worklog/(?:report|log|endpoint)/" + delim + r"+|"
+            r"(?:[A-Za-z0-9_./-]+/)?evidence/" + delim + r"*|"
+            r"[A-Za-z0-9_./-]+\.(?:csv|tsv|jsonl|log)(?=$|[\s`'\"、。，；：（）【】《》“”‘’<>()\[\],;:]))",
+            re.IGNORECASE,
+        )
+        src_ext_re = re.compile(
+            r"\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh|f|f90|f95|py|sh|bash|rs|go|ts|tsx|js|mjs|cmake)$",
+            re.IGNORECASE,
+        )
+        uniq_hits = []
+        seen = set()
+        for h in pat.findall(prompt_text):
+            norm = re.sub(r":\d+(?:[-–]\d+)?$", "", h.rstrip(".,;:）)】`'\"").strip())
+            if not norm or src_ext_re.search(norm):
+                continue
+            key = norm.lower()
+            if key not in seen:
+                seen.add(key)
+                uniq_hits.append(norm)
+        if len(uniq_hits) >= THRESHOLDS["explore_prompt_reports_crit"]:
+            msg = f"work-sol 提示词列出 {len(uniq_hits)} 份报告/证据/CSV 路径（仅提醒不阻断），建议先跑 1 条本地 0-Token Python 摘要脚本以压降耗时"
+            append_alert({
+                "conv_id": cid,
+                "pid": os.getppid(),
+                "cmd": "work-sol",
+                "model": sol_model,
+                "dir": tdir,
+                "session_id": "none",
+                "level": "warn",
+                "action": "warning",
+                "triggers": [{"level": "warn", "code": "sol_multi_report_prompt", "message": msg}],
+                "metrics": {"report_evidence_paths": len(uniq_hits), "samples": uniq_hits[:5]},
+                "solutions": build_solutions(["sol_multi_report_prompt"], tdir),
+                "dismissed": True,
+            })
+            print(f"⚠ [Reviewer 输入收敛提醒] {msg}", file=sys.stderr)
+        sys.exit(0)
+
     if action == "check-explore":
         # check-explore <target_dir> <conv_id> [coder_model] (reads prompt from stdin)
         tdir = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -1416,7 +1494,7 @@ def _cli_main():
         cid = sys.argv[7] if len(sys.argv) > 7 else ""
         flag_file = Path(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] else None
         coder_model = (sys.argv[9] if len(sys.argv) > 9 else "") or USER_CONFIG["models"].get("coder") or "default"
-        if cmd not in ("work", "resume", "explore-coder", "explore-astra"):
+        if cmd not in ("work", "resume", "explore-coder", "explore-astra", "work-sol", "test", "review", "recheck", "explore"):
             sys.exit(0)
         recorded_warn_sigs = set()
         while True:

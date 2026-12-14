@@ -147,32 +147,49 @@ ALLOW_REPORTS=0
 FORCE_MODE=0
 EPHEMERAL_MODE="${GPT_EPHEMERAL:-$CFG_EPHEMERAL}"
 
-while [ $# -gt 0 ]; do
-  case "${1:-}" in
-    --effort)
-      [ $# -ge 2 ] || { echo "参数不对: --effort 需要 low / medium / high / xhigh / max" >&2; exit 2; }
-      case "$2" in
-        low|medium|high|xhigh|max) CUSTOM_EFFORT="$2"; shift 2 ;;
-        *) echo "不支持的推理强度: $2（仅支持 low / medium / high / xhigh / max）" >&2; exit 2 ;;
-      esac ;;
-    --ssh)
-      ENABLE_SSH=1; shift ;;
-    --coder|--astra)
-      USE_CODER=1; shift ;;
-    --sol|--reviewer)
-      USE_SOL=1; shift ;;
-    --ephemeral|-e)
-      EPHEMERAL_MODE=1; shift ;;
-    --persist)
-      EPHEMERAL_MODE=0; shift ;;
-    --allow-reports)
-      ALLOW_REPORTS=1; shift ;;
-    --force)
-      FORCE_MODE=1; shift ;;
-    *)
-      break ;;
-  esac
-done
+parse_global_flags() {
+  PARSE_SHIFT=0
+  while [ $# -gt 0 ]; do
+    case "${1:-}" in
+      --effort)
+        [ $# -ge 2 ] || { echo "参数不对: --effort 需要 low / medium / high / xhigh / max" >&2; exit 2; }
+        case "$2" in
+          low|medium|high|xhigh|max) CUSTOM_EFFORT="$2"; shift 2; PARSE_SHIFT=$((PARSE_SHIFT + 2)) ;;
+          *) echo "不支持的推理强度: $2（仅支持 low / medium / high / xhigh / max）" >&2; exit 2 ;;
+        esac ;;
+      --ssh)
+        ENABLE_SSH=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --coder|--astra)
+        USE_CODER=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --sol|--reviewer)
+        USE_SOL=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --ephemeral|-e)
+        EPHEMERAL_MODE=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --persist)
+        EPHEMERAL_MODE=0; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --allow-reports)
+        ALLOW_REPORTS=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      --force)
+        FORCE_MODE=1; shift; PARSE_SHIFT=$((PARSE_SHIFT + 1)) ;;
+      *)
+        break ;;
+    esac
+  done
+}
+
+parse_global_flags "$@"
+shift "$PARSE_SHIFT"
+
+# 兼容子命令后、首个位置参数前的全局选项（如 `askgpt --effort medium --test --ssh <dir> "任务"`）；
+# 严禁触碰 `--experiment` 及其后的透传参数，也绝不扫描任务正文。
+case "${1:-}" in
+  --explore|--test|--relay|--luna|--review|--recheck|--resume|--image|--research|--check|--check-local|--check-ssh|--audit-log|--quota|--doctor|--ui)
+    _subcmd="$1"
+    shift
+    parse_global_flags "$@"
+    shift "$PARSE_SHIFT"
+    set -- "$_subcmd" "$@" ;;
+esac
 
 if [ "$USE_CODER" -eq 1 ] && [ "$USE_SOL" -eq 1 ]; then
   echo "错误: --coder/--astra 与 --sol/--reviewer 不能同时使用" >&2
@@ -395,7 +412,7 @@ run() {  # run <名字> <模型> <档位> <目标目录> <codex 参数...>
   "$CODEX" "${codex_args[@]}" -o "$out" </dev/null >"$err" 2>&1 &
   codex_pid=$!
   write_active_state "$active_file" "$name" "$model" "$effort" "$target_dir" "$start_ts" "$err" "$out" "$codex_pid" "$guard_flag" "$is_ephem"
-  if [ "$FORCE_MODE" -eq 0 ] && { [ "$name" = "work" ] || [ "$name" = "resume" ] || [ "$name" = "explore-coder" ]; } && [ -f "$GUARD_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+  if [ "$FORCE_MODE" -eq 0 ] && { [ "$name" = "work" ] || [ "$name" = "resume" ] || [ "$name" = "explore-coder" ] || [ "$name" = "work-sol" ] || [ "$name" = "test" ] || [ "$name" = "review" ] || [ "$name" = "recheck" ] || [ "$name" = "explore" ]; } && [ -f "$GUARD_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
     python3 "$GUARD_SCRIPT" watch "$codex_pid" "$$" "$name" "$err" "$target_dir" "${ANTIGRAVITY_CONVERSATION_ID:-}" "$guard_flag" "${model:-default}" >/dev/null 2>&1 &
     watch_pid=$!
   fi
@@ -713,11 +730,16 @@ $RELAY_ASK$(ssh_note)" ;;
   *)
     need $# 2; acquire_dir_lock "$1"
     if [ "$USE_SOL" -eq 1 ]; then
+      if [ "$FORCE_MODE" -eq 0 ] && [ "$ALLOW_REPORTS" -eq 0 ] && [ -f "$GUARD_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$2" | python3 "$GUARD_SCRIPT" check-sol-prompt "$(realpath -m "$1")" "${ANTIGRAVITY_CONVERSATION_ID:-}" "${REVIEW:-default}" || true
+      fi
       lv="$(effort_level "$CFG_EFF_WORK_SOL")"
       sb="$(sandbox_for workspace-write)"
       model_flags "$REVIEW"
       run work-sol "$REVIEW" "$lv" "$(realpath -m "$1")" exec "${MODEL_ARGS[@]}" -c "$(effort_arg "$CFG_EFF_WORK_SOL")" -s "$sb" \
-        --skip-git-repo-check -C "$1" "$2 $RULES$(ssh_note)"
+        --skip-git-repo-check -C "$1" "$2
+$RULES
+Reviewer 聚焦约束：本次仅完成单一明确脚本或单份报告，优先复用已有摘要与公共模块（如 doc/ops/runner/gates.py），合并零碎只读查询，避免无界翻读与倾倒大日志。$(ssh_note)"
     else
       lv="$(effort_level "$CFG_EFF_WORK")"
       sb="$(sandbox_for workspace-write)"

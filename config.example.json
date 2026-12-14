@@ -47,6 +47,12 @@
     "explore_cum_crit": 262144,
     "explore_loop_exec": 20,
     "explore_repeat_window": 10,
-    "explore_repeat_min": 4
+    "explore_repeat_min": 4,
+    "sol_exec_l1": 20,
+    "sol_exec_l2": 35,
+    "sol_cum_l1": 131072,
+    "sol_cum_l2": 262144,
+    "review_exec_l1": 20,
+    "review_cum_l1": 131072
   }
 }
